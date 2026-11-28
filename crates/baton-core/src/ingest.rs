@@ -14,7 +14,7 @@ use gix::objs::WriteTo as _;
 use gix::objs::tree::EntryKind;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A thread longer than this is not walked in one request.
@@ -83,7 +83,12 @@ pub struct Pool {
     objects: HashMap<Oid, (ObjectKind, Held)>,
     bytes: usize,
     spill: Option<Arc<PathBuf>>,
+    /// Small objects read back from the spill dir, shared by every clone of this pool.
+    cache: Arc<Mutex<HashMap<Oid, Arc<[u8]>>>>,
 }
+
+const CACHE_MAX: usize = 2048;
+const CACHE_OBJECT_MAX: usize = 1 << 20;
 
 impl Pool {
     /// A pool that spills to `dir` once its memory passes `SPILL_AT`.
@@ -149,7 +154,21 @@ impl Pool {
 
     pub fn get(&self, id: &Oid) -> Option<(ObjectKind, Arc<[u8]>)> {
         let (kind, held) = self.objects.get(id)?;
-        Some((*kind, held.read()?))
+        if let Held::Mem(bytes) = held {
+            return Some((*kind, bytes.clone()));
+        }
+        if let Some(bytes) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+            return Some((*kind, bytes.clone()));
+        }
+        let bytes = held.read()?;
+        if bytes.len() <= CACHE_OBJECT_MAX {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(*id, bytes.clone());
+        }
+        Some((*kind, bytes))
     }
 }
 
