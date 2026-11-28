@@ -18,6 +18,7 @@ use baton_core::{
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{interval, timeout};
@@ -37,6 +38,12 @@ const MAX_STALE: u8 = 2;
 const BASES: usize = 8;
 
 type Key = (ProjectKey, ThreadId);
+
+fn pooled(spill: &Option<PathBuf>) -> Pool {
+    spill
+        .as_ref()
+        .map_or_else(Pool::default, |dir| Pool::spilling(dir.clone()))
+}
 
 enum In {
     Control(Control),
@@ -77,6 +84,8 @@ struct Session<'a> {
     /// `objects_sent` carries its own transfer number, so order is the only thing that pairs them.
     waiting: VecDeque<Key>,
     pool: Pool,
+    spill: Option<PathBuf>,
+    pending: VecDeque<In>,
     unsynced: BTreeSet<ProjectKey>,
     xfer: u32,
 }
@@ -119,6 +128,7 @@ pub async fn run(
     rx: &mut UnboundedReceiver<Cmd>,
     projects: &mut Projects,
     log: &Log,
+    spill: Option<PathBuf>,
 ) -> End {
     let (sink, stream) = ws.split();
     let (tx, inbox) = unbounded_channel();
@@ -137,7 +147,9 @@ pub async fn run(
         blocked: HashMap::new(),
         follows: HashMap::new(),
         waiting: VecDeque::new(),
-        pool: Pool::default(),
+        pool: pooled(&spill),
+        spill,
+        pending: VecDeque::new(),
         unsynced: BTreeSet::new(),
         xfer: 1,
     };
@@ -157,13 +169,51 @@ impl Session<'_> {
     }
 
     async fn send_frames(&mut self, frames: Vec<Vec<u8>>) -> Result<()> {
-        for frame in frames {
-            self.sink
-                .feed(Message::Binary(Bytes::from(frame)))
-                .await
-                .context("sending")?;
+        let result = async {
+            for frame in frames {
+                self.sink
+                    .feed(Message::Binary(Bytes::from(frame)))
+                    .await
+                    .context("sending")?;
+            }
+            self.sink.flush().await.context("sending")
         }
-        self.sink.flush().await.context("sending")
+        .await;
+        if result.is_err()
+            && let Some(err) = self.take_server_error()
+        {
+            return Err(err);
+        }
+        result
+    }
+
+    async fn next_event(&mut self) -> Option<In> {
+        if let Some(event) = self.pending.pop_front() {
+            return Some(event);
+        }
+        self.inbox.recv().await
+    }
+
+    fn try_next_event(&mut self) -> Option<In> {
+        self.pending
+            .pop_front()
+            .or_else(|| self.inbox.try_recv().ok())
+    }
+
+    fn take_server_error(&mut self) -> Option<anyhow::Error> {
+        while let Ok(event) = self.inbox.try_recv() {
+            match event {
+                In::Control(Control::Error { code, message }) => {
+                    self.log
+                        .line(&format!("sync: the server said {code}: {message}"));
+                    return Some(anyhow!(
+                        "the server refused this session: {code}: {message}"
+                    ));
+                }
+                other => self.pending.push_back(other),
+            }
+        }
+        None
     }
 
     async fn send(&mut self, message: &Control) -> Result<()> {
@@ -193,6 +243,9 @@ impl Session<'_> {
             Some(In::Control(Control::Welcome { machine, heads, .. })) => {
                 self.me = machine;
                 self.on_heads(heads);
+                for project in self.projects.keys().cloned().collect::<Vec<_>>() {
+                    self.unsynced.insert(project);
+                }
             }
             Some(In::Control(Control::Error { code, message })) => {
                 return Err(anyhow!("the server said {code}: {message}"));
@@ -212,11 +265,11 @@ impl Session<'_> {
         loop {
             self.flush_syncs().await?;
             tokio::select! {
-                event = self.inbox.recv() => {
+                event = self.next_event() => {
                     heard = Instant::now();
                     let Some(event) = event else { return Err(anyhow!("the reader stopped")) };
                     self.on_event(event).await?;
-                    while let Ok(event) = self.inbox.try_recv() {
+                    while let Some(event) = self.try_next_event() {
                         self.on_event(event).await?;
                     }
                 }
@@ -224,8 +277,9 @@ impl Session<'_> {
                     None => return Ok(End::Shutdown),
                     Some(Cmd::Project(key, writer)) => {
                         if self.projects.insert(key.clone(), writer).is_none() {
-                            self.send(&Control::Subscribe { project: key }).await?;
+                            self.send(&Control::Subscribe { project: key.clone() }).await?;
                         }
+                        self.unsynced.insert(key);
                     }
                     Some(Cmd::Dirty(project, thread)) => {
                         self.push(&(project, thread)).await?;
@@ -234,8 +288,10 @@ impl Session<'_> {
                                 Cmd::Dirty(project, thread) => self.push(&(project, thread)).await?,
                                 Cmd::Project(key, writer) => {
                                     if self.projects.insert(key.clone(), writer).is_none() {
-                                        self.send(&Control::Subscribe { project: key }).await?;
+                                        self.send(&Control::Subscribe { project: key.clone() })
+                                            .await?;
                                     }
+                                    self.unsynced.insert(key);
                                 }
                             }
                         }
@@ -325,6 +381,11 @@ impl Session<'_> {
             Control::Error { code, message } => {
                 self.log
                     .line(&format!("sync: the server said {code}: {message}"));
+                if code == "too_large" {
+                    return Err(anyhow!(
+                        "the server refused this session: too_large: {message}"
+                    ));
+                }
                 Ok(())
             }
             _ => Ok(()),
@@ -653,7 +714,7 @@ impl Session<'_> {
             }
         }
         if self.follows.is_empty() {
-            self.pool = Pool::default();
+            self.pool = pooled(&self.spill);
         }
         Ok(())
     }

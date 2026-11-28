@@ -13,26 +13,129 @@ use crate::wire::{IDS_PER_MESSAGE, Object, ObjectKind};
 use gix::objs::WriteTo as _;
 use gix::objs::tree::EntryKind;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// A thread longer than this is not walked in one request.
 const MAX_CHAIN: usize = 20_000;
 
-/// Objects received and hash-checked but not yet stored. Cloning shares the bytes.
+const SPILL_AT: usize = 128 << 20;
+
+#[derive(Clone)]
+enum Held {
+    Mem(Arc<[u8]>),
+    Disk { path: PathBuf, len: usize },
+}
+
+impl Held {
+    fn len(&self) -> usize {
+        match self {
+            Self::Mem(bytes) => bytes.len(),
+            Self::Disk { len, .. } => *len,
+        }
+    }
+
+    fn read(&self) -> Option<Arc<[u8]>> {
+        match self {
+            Self::Mem(bytes) => Some(bytes.clone()),
+            Self::Disk { path, .. } => {
+                let bytes = std::fs::read(path).ok()?;
+                Some(Arc::from(bytes.into_boxed_slice()))
+            }
+        }
+    }
+}
+
+/// Creates a fresh spill directory for one connection: `base/prefix-<unique>`.
+pub fn new_spill_dir(base: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = base.join(format!("{prefix}-{unique}"));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Removes spill directories of `base` left behind by connections that died, and `base` itself
+/// when nothing is left. A live connection's dir is younger than `older_than` and stays.
+pub fn clean_spill_dirs(base: &Path, older_than: Duration) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let young = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .is_some_and(|at| at.elapsed().unwrap_or(older_than) < older_than);
+        if !young {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Objects received and hash-checked but not yet stored. Cloning shares the objects and the spill
+/// directory; a pool with a spill dir writes its larger objects to disk so its memory stays bounded.
 #[derive(Clone, Default)]
 pub struct Pool {
-    objects: HashMap<Oid, (ObjectKind, Arc<[u8]>)>,
+    objects: HashMap<Oid, (ObjectKind, Held)>,
     bytes: usize,
+    spill: Option<Arc<PathBuf>>,
 }
 
 impl Pool {
+    /// A pool that spills to `dir` once its memory passes `SPILL_AT`.
+    pub fn spilling(dir: PathBuf) -> Self {
+        Self {
+            spill: Some(Arc::new(dir)),
+            ..Self::default()
+        }
+    }
+
     pub fn insert(&mut self, object: Object) {
         let Object {
             kind, id, bytes, ..
         } = object;
-        self.bytes += bytes.len();
-        if let Some((_, old)) = self.objects.insert(id, (kind, bytes.into())) {
-            self.bytes -= old.len();
+        let held = Held::Mem(bytes.into());
+        self.bytes += held.len();
+        if let Some(old) = self.objects.insert(id, (kind, held)) {
+            self.bytes -= old.1.len();
+        }
+        self.spill_down();
+    }
+
+    fn spill_down(&mut self) {
+        if self.bytes <= SPILL_AT {
+            return;
+        }
+        let Some(dir) = self.spill.clone() else {
+            return;
+        };
+        let mut mem: Vec<Oid> = self
+            .objects
+            .iter()
+            .filter(|(_, (_, held))| matches!(held, Held::Mem(_)))
+            .map(|(id, _)| *id)
+            .collect();
+        mem.sort_by_key(|id| std::cmp::Reverse(self.objects[id].1.len()));
+        for id in mem {
+            if self.bytes <= SPILL_AT {
+                break;
+            }
+            let (_, held) = self.objects.get_mut(&id).expect("id came from this map");
+            let Held::Mem(bytes) = held else {
+                continue;
+            };
+            let bytes = bytes.clone();
+            let path = dir.join(hex(&id));
+            if std::fs::write(&path, &bytes[..]).is_err() {
+                continue;
+            }
+            let len = bytes.len();
+            *held = Held::Disk { path, len };
+            self.bytes -= len;
         }
     }
 
@@ -44,9 +147,14 @@ impl Pool {
         self.objects.is_empty()
     }
 
-    pub fn get(&self, id: &Oid) -> Option<(ObjectKind, &Arc<[u8]>)> {
-        self.objects.get(id).map(|(kind, bytes)| (*kind, bytes))
+    pub fn get(&self, id: &Oid) -> Option<(ObjectKind, Arc<[u8]>)> {
+        let (kind, held) = self.objects.get(id)?;
+        Some((*kind, held.read()?))
     }
+}
+
+fn hex(id: &Oid) -> String {
+    id.to_string()
 }
 
 pub enum Verdict {
@@ -233,7 +341,7 @@ impl Walk<'_> {
             return Ok(None);
         }
         let pool = self.pool;
-        let Some((kind, bytes)) = pool.get(&id) else {
+        let Some((kind, pooled)) = pool.get(&id) else {
             match self.repo.object_kind(id).map_err(store_err)? {
                 None => self.want(id),
                 Some(ObjectKind::Tree) => self.fits(id, depth)?,
@@ -244,7 +352,7 @@ impl Walk<'_> {
         if kind != ObjectKind::Tree {
             return Err(format!("{id} is not a tree"));
         }
-        let entries = parse_tree(bytes)?;
+        let entries = parse_tree(&pooled)?;
         let before = match old {
             Some(old) => self.old_entries(old),
             None => HashMap::new(),
@@ -335,8 +443,12 @@ impl Walk<'_> {
     /// The child trees of `id`, and whether `id` itself is present in the pool or the repo.
     fn child_trees(&self, id: Oid) -> std::result::Result<(Vec<Oid>, bool), String> {
         let stored;
+        let pooled;
         let bytes: &[u8] = match self.pool.get(&id) {
-            Some((_, bytes)) => bytes,
+            Some((_, bytes)) => {
+                pooled = bytes;
+                &pooled
+            }
             None => match self.repo.read_raw(id).map_err(store_err)? {
                 Some((ObjectKind::Tree, bytes)) => {
                     stored = bytes;
@@ -381,8 +493,12 @@ impl Walk<'_> {
     /// stored and awaited when it is not.
     fn check_content(&mut self, id: Oid, special: Special) -> std::result::Result<(), String> {
         let stored;
+        let pooled;
         let bytes: &[u8] = match self.pool.get(&id) {
-            Some((_, bytes)) => bytes,
+            Some((_, bytes)) => {
+                pooled = bytes;
+                &pooled
+            }
             None => match self.repo.read_raw(id).map_err(store_err)? {
                 Some((_, bytes)) => {
                     stored = bytes;
@@ -511,7 +627,7 @@ pub fn store(repo: &SideRepo, pool: &Pool, plan: &Intake) -> Result<()> {
         let Some((_, bytes)) = pool.get(id) else {
             continue;
         };
-        let stored = repo.write_raw(*kind, bytes)?;
+        let stored = repo.write_raw(*kind, &bytes)?;
         if stored != *id {
             return Err(Error::Git(format!("object {id} was stored as {stored}")));
         }

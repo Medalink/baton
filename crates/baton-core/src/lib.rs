@@ -34,7 +34,10 @@ pub use id::{
     ThreadId, TreeId, TurnId, TurnSeq, UnixMillis,
 };
 pub use ignore::Case;
-pub use ingest::{Intake, Pool, Verdict, plan as plan_ingest, store as store_ingest};
+pub use ingest::{
+    Intake, Pool, Verdict, clean_spill_dirs, new_spill_dir, plan as plan_ingest,
+    store as store_ingest,
+};
 pub use names::{
     MAX_NAME_LEN, MAX_TREE_DEPTH, Special, check_blob, check_entry, check_file, check_name,
 };

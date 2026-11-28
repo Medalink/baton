@@ -595,6 +595,7 @@ pub fn run() -> Result<()> {
     let user = UserConfig::load(&dirs.user_config()).map_err(|e| anyhow!("{e}"))?;
     let machine = user.machine.clone().unwrap_or_else(MachineId::from_host);
     let (link, link_rx) = Link::channel();
+    let spill_base = dirs.data().join("spill");
     let daemon = Arc::new(Daemon::new(
         dirs,
         Arc::clone(&log),
@@ -633,7 +634,13 @@ pub fn run() -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    runtime.spawn(link::run(link_rx, user.server, machine, Arc::clone(&log)));
+    runtime.spawn(link::run(
+        link_rx,
+        user.server,
+        machine,
+        Arc::clone(&log),
+        spill_base,
+    ));
     let result = runtime.block_on(server::serve(Arc::clone(&daemon)));
     if let Err(e) = &result {
         log.line(&format!("daemon stopped: {e:#}"));

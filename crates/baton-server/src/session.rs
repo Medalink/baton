@@ -8,7 +8,7 @@ use crate::project::{Advance, Event, Outcome, Project};
 use anyhow::{Result, bail};
 use baton_core::{
     Assembler, Control, Frame, Head, IDS_PER_MESSAGE, Limits, MAX_FRAME, MAX_OBJECT, PROTO, Pool,
-    ProjectKey, decode, encode_control, encode_object,
+    ProjectKey, decode, encode_control, encode_object, new_spill_dir,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use std::collections::HashSet;
@@ -29,6 +29,7 @@ const SILENCE: Duration = Duration::from_secs(60);
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// The goodbye (an error and a close frame) to a client that may have stopped reading.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a live session checks that its device is still enrolled. A revoked device is cut off
 /// within this long, or at its next request or forwarded event, whichever comes first.
 const REVOKE_CHECK: Duration = Duration::from_secs(2);
@@ -73,6 +74,8 @@ pub struct Session<S> {
     subs: StreamMap<ProjectKey, BroadcastStream<Arc<Event>>>,
     named: HashSet<ProjectKey>,
     pool: Pool,
+    /// Where this session spills pooled objects, so a push larger than the wire cap still syncs.
+    spill: Option<std::path::PathBuf>,
     assembler: Assembler,
     xfer: u32,
     said_hello: bool,
@@ -84,6 +87,7 @@ where
         + Sink<Message, Error = tokio_tungstenite::tungstenite::Error>,
 {
     pub fn new(ws: S, id: u64, identity: Identity, shared: Arc<Shared>) -> Self {
+        let spill = new_spill_dir(&shared.spill, "session").ok();
         Self {
             ws: Box::pin(ws),
             id,
@@ -91,11 +95,18 @@ where
             shared,
             subs: StreamMap::new(),
             named: HashSet::new(),
-            pool: Pool::default(),
+            pool: Self::pooled(&spill),
+            spill,
             assembler: Assembler::new(MAX_OBJECT),
             xfer: 0,
             said_hello: false,
         }
+    }
+
+    fn pooled(spill: &Option<std::path::PathBuf>) -> Pool {
+        spill
+            .as_ref()
+            .map_or_else(Pool::default, |dir| Pool::spilling(dir.clone()))
     }
 
     fn next_xfer(&mut self) -> u32 {
@@ -123,6 +134,9 @@ where
     pub async fn run(mut self) {
         let machine = self.identity.machine.clone();
         let outcome = self.serve().await;
+        if let Some(dir) = &self.spill {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         if let Err(v) = &outcome {
             log(&format!(
                 "session {} ({machine}): {}: {}",
@@ -135,10 +149,23 @@ where
                     code: v.code.into(),
                     message: v.message.clone(),
                 };
-                let _ = self
-                    .ws
-                    .feed(Message::Binary(Bytes::from(encode_control(&error))))
+                let _ = timeout(SEND_TIMEOUT, async {
+                    self.ws
+                        .feed(Message::Binary(Bytes::from(encode_control(&error))))
+                        .await?;
+                    self.ws.flush().await
+                })
+                .await;
+                if v.code == "too_large" {
+                    let _ = timeout(DRAIN_TIMEOUT, async {
+                        while let Some(message) = self.ws.next().await {
+                            if matches!(message, Err(_) | Ok(Message::Close(_))) {
+                                break;
+                            }
+                        }
+                    })
                     .await;
+                }
             }
             let _ = self
                 .ws
@@ -148,7 +175,7 @@ where
                 })))
                 .await;
         };
-        let _ = timeout(CLOSE_TIMEOUT, goodbye).await;
+        let _ = timeout(CLOSE_TIMEOUT + DRAIN_TIMEOUT, goodbye).await;
         log(&format!("session {} ({machine}): closed", self.id));
     }
 
@@ -328,7 +355,7 @@ where
                     .await?;
                 let reply = match outcome {
                     Outcome::Advanced => {
-                        self.pool = Pool::default();
+                        self.pool = Self::pooled(&self.spill);
                         Control::Advanced {
                             xfer,
                             thread: thread.clone(),
@@ -345,7 +372,7 @@ where
                         current,
                         detail,
                     } => {
-                        self.pool = Pool::default();
+                        self.pool = Self::pooled(&self.spill);
                         Control::Refused {
                             xfer,
                             thread: thread.clone(),
