@@ -185,7 +185,10 @@ server.toml                    optional, the auth provider
 server.lock                    one server per data dir
 empty.git                      an empty bare repo, read only, that an advance for a new project is checked against
 projects/<ProjectKey>.git      plain bare repo, refs/baton/<thread>, gc.auto = 0
+spill/session-<n>/             pooled objects of a push too large for memory, emptied at start
 ```
+
+A session pool keeps at most 128 MiB of received objects in memory and writes the rest to its `spill/` directory. An object's file goes when the last pool holding it drops, which for a push is when the writer has answered its `advance` with `advanced` or `refused`, and the whole directory goes when the session ends. At start the server holds `server.lock`, so every directory found under `spill/` is left over from a process that died and is removed. The daemon does the same under its own data dir, behind `daemon.lock`.
 
 A project's directory name is its key with `/` replaced by `+`, plus `.git` (`github.com+acme+app.git`). Each project has one writer thread. It takes the advance requests of every session in arrival order, so a compare-and-swap never races another one in the same process.
 

@@ -14,18 +14,28 @@ use gix::objs::WriteTo as _;
 use gix::objs::tree::EntryKind;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 /// A thread longer than this is not walked in one request.
 const MAX_CHAIN: usize = 20_000;
 
 const SPILL_AT: usize = 128 << 20;
 
+static SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct SpillFile(PathBuf);
+
+impl Drop for SpillFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[derive(Clone)]
 enum Held {
     Mem(Arc<[u8]>),
-    Disk { path: PathBuf, len: usize },
+    Disk { file: Arc<SpillFile>, len: usize },
 }
 
 impl Held {
@@ -39,8 +49,8 @@ impl Held {
     fn read(&self) -> Option<Arc<[u8]>> {
         match self {
             Self::Mem(bytes) => Some(bytes.clone()),
-            Self::Disk { path, .. } => {
-                let bytes = std::fs::read(path).ok()?;
+            Self::Disk { file, .. } => {
+                let bytes = std::fs::read(&file.0).ok()?;
                 Some(Arc::from(bytes.into_boxed_slice()))
             }
         }
@@ -58,21 +68,14 @@ pub fn new_spill_dir(base: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Removes spill directories of `base` left behind by connections that died, and `base` itself
-/// when nothing is left. A live connection's dir is younger than `older_than` and stays.
-pub fn clean_spill_dirs(base: &Path, older_than: Duration) {
+/// Removes every spill directory of `base`. Call it at start, once the process holds the lock that
+/// proves no other one spills to `base`: whatever is there belongs to a connection that died.
+pub fn clean_spill_dirs(base: &Path) {
     let Ok(entries) = std::fs::read_dir(base) else {
         return;
     };
     for entry in entries.flatten() {
-        let young = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .is_some_and(|at| at.elapsed().unwrap_or(older_than) < older_than);
-        if !young {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
+        let _ = std::fs::remove_dir_all(entry.path());
     }
 }
 
@@ -134,12 +137,16 @@ impl Pool {
                 continue;
             };
             let bytes = bytes.clone();
-            let path = dir.join(hex(&id));
-            if std::fs::write(&path, &bytes[..]).is_err() {
+            let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let file = SpillFile(dir.join(format!("{seq}-{}", hex(&id))));
+            if std::fs::write(&file.0, &bytes[..]).is_err() {
                 continue;
             }
             let len = bytes.len();
-            *held = Held::Disk { path, len };
+            *held = Held::Disk {
+                file: Arc::new(file),
+                len,
+            };
             self.bytes -= len;
         }
     }

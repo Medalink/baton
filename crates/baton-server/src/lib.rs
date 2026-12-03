@@ -43,7 +43,6 @@ const MAX_HANDSHAKES: usize = 128;
 /// A project writer with no work for this long ends, and its project is forgotten once nothing holds it.
 const WRITER_IDLE: Duration = Duration::from_secs(30);
 const SWEEP_EVERY: Duration = Duration::from_secs(10);
-const SPILL_GONE: Duration = Duration::from_secs(24 * 3600);
 
 /// A place in the pool of connections still shaking hands, and the time by which they must be done.
 struct Handshake {
@@ -210,7 +209,7 @@ pub async fn serve(options: ServeOptions) -> Result<()> {
         spill: options.data.join("spill"),
         next_session: AtomicU64::new(1),
     });
-    clean_spill_dirs(&shared.spill, SPILL_GONE);
+    clean_spill_dirs(&shared.spill);
 
     let listener = TcpListener::bind(options.listen)
         .await

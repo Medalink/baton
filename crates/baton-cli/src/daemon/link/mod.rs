@@ -23,7 +23,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const LAST_RETRY: Duration = Duration::from_secs(3);
 const TOO_LARGE_RETRY: Duration = Duration::from_secs(60);
-const SPILL_GONE: Duration = Duration::from_secs(24 * 3600);
 
 pub type Projects = BTreeMap<ProjectKey, Writer>;
 
@@ -77,7 +76,7 @@ pub async fn run(
         while rx.recv().await.is_some() {}
         return;
     };
-    clean_spill_dirs(&spill_base, SPILL_GONE);
+    clean_spill_dirs(&spill_base);
     log.line(&format!("sync: server {}", server.url.url()));
     let mut projects = Projects::new();
     let mut wait = FIRST_RETRY;
