@@ -61,6 +61,8 @@ baton admin [--data dir] reindex|threads
 
 Each project gets a side bare repo owned only by the daemon, at `<data>/projects/<ProjectKey>.git`. Turn commits and their objects are written there, never into the user's repo. This keeps baton off the user's packed-refs, object store, and `gc`, at the cost of a second copy of file contents.
 
+A side repo is written loose and packed later (the server's project repos the same way). After a job that stored objects, the writer estimates the loose objects the way git's `gc.auto` does (the entries of `objects/17`, times 256). Past 6,700 it runs `git repack -d` once it has had no job for 5 s, or right after the job when the count passes sixteen times that (107,200), so a steady stream of work cannot hold packing off. That packs the loose objects a ref reaches into one new pack and removes the loose copies. Past 50 packs the next run is `git repack -a -d -k`, which rewrites everything into one pack and keeps unreachable objects. Nothing is pruned: a loose object no ref reaches stays loose and is left out of the count that triggers the next run. This is the one place baton runs `git` in a daemon or server process; with no `git` on the PATH the log says so once and the repo stays loose. A failed run is retried after 10 minutes, and `gc.auto = 0` stays, so git itself never packs the repo.
+
 A thread's first turn commit has no parent and carries `Baton-Base: <user HEAD>`. Later turns of the thread chain to the previous turn. The server therefore never needs the project's real history, and every object it holds is complete.
 
 Commit layout:
@@ -184,7 +186,7 @@ server.sqlite
 server.toml                    optional, the auth provider
 server.lock                    one server per data dir
 empty.git                      an empty bare repo, read only, that an advance for a new project is checked against
-projects/<ProjectKey>.git      plain bare repo, refs/baton/<thread>, gc.auto = 0
+projects/<ProjectKey>.git      plain bare repo, refs/baton/<thread>, gc.auto = 0, packed by its writer
 spill/session-<n>/             pooled objects of a push too large for memory, emptied at start
 ```
 
@@ -408,7 +410,7 @@ The per-turn statistics are cached in `report-cache/<project>.bin` under baton's
 
 | Question | Decision | Evidence |
 |---|---|---|
-| Loose objects or a pack per turn | Loose objects, written serially by the project's one writer thread | 12 objects take about 1.2 ms serially. A pack per turn is no faster. Threaded writes stalled once near 150 ms. |
+| Loose objects or a pack per turn | Loose objects, written serially by the project's one writer thread, packed in bulk once 6,700 have gathered | 12 objects take about 1.2 ms serially. A pack per turn is no faster. Threaded writes stalled once near 150 ms. Loose objects never shrink on their own: one project held 36,112 (1.24 GiB) and `git repack -a -d` made them 36 MB. |
 | Tree edit | Plumbing `gix::objs::tree::Editor` on the previous tree. Never `Repository::edit_tree` | About 5 ms for a 3-file turn on 9,700 files, against 53 ms, because `edit_tree` probes the object database per entry. In the daemon, sync plus commit plus ref update for the 3-file turns of the latency run take a median 3.9 ms. |
 | Empty blob | Written explicitly, and the empty tree only when a commit needs it | `write_blob(b"")` does not store the empty blob. `e2e/local.sh` checks it with `git cat-file -e` and runs `fsck --strict --no-dangling` over the side repo. |
 | Ignore rules | gix excludes over an empty in-memory index, for every decision | It matches `git check-ignore` exactly. The `ignore` crate disagrees on repo-local `core.excludesFile` and on nested repos. |

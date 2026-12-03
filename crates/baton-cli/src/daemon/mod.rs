@@ -180,6 +180,7 @@ impl Daemon {
             self.dirs.side_repo(project),
             project.clone(),
             self.link.clone(),
+            Arc::clone(&self.log),
         )
         .map_err(|e| anyhow!("{e}"))?;
         let writer = self

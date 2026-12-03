@@ -3,13 +3,15 @@
 //! server reads and stores through it too, so a followed turn and a local turn never write at once.
 
 use super::link::Link;
+use super::log::Log;
 use baton_core::{
-    BlobPayload, Error, MachineId, Oid, Pool, ProjectKey, Result, SideRepo, StageTimes, Stored,
-    ThreadId, TipMove, TreeEdit, TreeId, TurnDraft, TurnId, TurnRecord, TurnVerdict, UnixMillis,
-    Verdict, plan_ingest, store_ingest,
+    BlobPayload, Error, MachineId, Oid, Packer, Pool, ProjectKey, Result, SideRepo, StageTimes,
+    Stored, ThreadId, TipMove, TreeEdit, TreeId, TurnDraft, TurnId, TurnRecord, TurnVerdict,
+    UnixMillis, Verdict, plan_ingest, store_ingest,
 };
 use std::path::PathBuf;
-use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
+use std::sync::Arc;
+use std::sync::mpsc::{RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -87,13 +89,13 @@ fn gone() -> Error {
 impl Writer {
     /// Starts the writer thread and returns once the repo is open (or has failed to open). After each
     /// turn it commits, it tells `link` which thread moved.
-    pub fn spawn(dir: PathBuf, project: ProjectKey, link: Link) -> Result<Self> {
+    pub fn spawn(dir: PathBuf, project: ProjectKey, link: Link, log: Arc<Log>) -> Result<Self> {
         let (tx, rx) = channel::<Job>();
         let (ready_tx, ready_rx) = sync_channel(1);
         std::thread::Builder::new()
             .name("baton-writer".into())
             .spawn(move || {
-                let repo = match SideRepo::open_or_init(&dir) {
+                let mut repo = match SideRepo::open_or_init(&dir) {
                     Ok(repo) => {
                         let _ = ready_tx.send(Ok(()));
                         repo
@@ -103,7 +105,32 @@ impl Writer {
                         return;
                     }
                 };
-                for job in rx {
+                let mut packer = Packer::start(&repo);
+                loop {
+                    if packer.overdue() {
+                        log.line(&packer.run(&mut repo));
+                    }
+                    let job = match packer.wait() {
+                        None => match rx.recv() {
+                            Ok(job) => job,
+                            Err(_) => return,
+                        },
+                        Some(idle) => match rx.recv_timeout(idle) {
+                            Ok(job) => job,
+                            Err(RecvTimeoutError::Timeout) => {
+                                log.line(&packer.run(&mut repo));
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        },
+                    };
+                    let stored = matches!(
+                        job,
+                        Job::Commit { .. } | Job::StoreVerdict { .. } | Job::Ingest { .. }
+                    );
+                    if matches!(job, Job::Apply { .. }) {
+                        packer.hold();
+                    }
                     match job {
                         Job::HasTree(tree, reply) => {
                             let _ = reply.send(repo.has_tree(tree));
@@ -164,6 +191,9 @@ impl Writer {
                         } => {
                             let _ = reply.send(ingest(&repo, &thread, new, &pool));
                         }
+                    }
+                    if stored {
+                        packer.wrote(&repo);
                     }
                 }
             })

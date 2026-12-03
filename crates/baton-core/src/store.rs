@@ -19,6 +19,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod pack;
+pub use pack::{PackLoad, PackReport, Packer};
+
 const REF_PREFIX: &str = "refs/baton/";
 const VERDICT_PREFIX: &str = "refs/baton-verdict/";
 const VERDICT_FILE: &str = "verdict.json";

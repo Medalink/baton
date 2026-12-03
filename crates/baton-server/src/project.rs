@@ -6,8 +6,8 @@ use crate::db::{Db, IndexRow};
 use crate::log::log;
 use anyhow::{Context, Result};
 use baton_core::{
-    Head, INLINE_MAX, Intake, MachineId, Meta, ObjectKind, Oid, Pool, ProjectKey, RefuseReason,
-    SideRepo, Stored, ThreadId, TipMove, TurnId, Verdict, plan_ingest, store_ingest,
+    Head, INLINE_MAX, Intake, MachineId, Meta, ObjectKind, Oid, Packer, Pool, ProjectKey,
+    RefuseReason, SideRepo, Stored, ThreadId, TipMove, TurnId, Verdict, plan_ingest, store_ingest,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -207,7 +207,7 @@ struct Worker {
 
 impl Worker {
     fn run(self, jobs: mpsc::Receiver<Job>) {
-        let repo = match SideRepo::open_or_init(&self.dir) {
+        let mut repo = match SideRepo::open_or_init(&self.dir) {
             Ok(repo) => repo,
             Err(e) => {
                 log(&format!(
@@ -218,7 +218,26 @@ impl Worker {
                 return;
             }
         };
-        for job in jobs {
+        let mut packer = Packer::start(&repo);
+        loop {
+            if packer.overdue() {
+                log(&packer.run(&mut repo));
+            }
+            let job = match packer.wait() {
+                None => match jobs.recv() {
+                    Ok(job) => job,
+                    Err(_) => return,
+                },
+                Some(idle) => match jobs.recv_timeout(idle) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        log(&packer.run(&mut repo));
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                },
+            };
+            let stored = matches!(job, Job::Advance(..));
             let survived = match job {
                 Job::Advance(request, reply) => {
                     let thread = request.thread.clone();
@@ -255,6 +274,9 @@ impl Worker {
             if !survived {
                 // The repo handle may hold half-updated state, so this writer stops; the next job starts a new one.
                 return;
+            }
+            if stored {
+                packer.wrote(&repo);
             }
         }
     }

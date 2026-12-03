@@ -62,8 +62,8 @@ pub use schema::{
     VERDICT_SCHEMA,
 };
 pub use store::{
-    BlobPayload, ChangeKind, FlatEntry, PathChange, SideRepo, StageTimes, Stored, TipMove,
-    TreeEdit, TurnRecord,
+    BlobPayload, ChangeKind, FlatEntry, PackLoad, PackReport, Packer, PathChange, SideRepo,
+    StageTimes, Stored, TipMove, TreeEdit, TurnRecord,
 };
 pub use turn::{Check, SkippedPath, Subject, Turn, TurnDraft};
 pub use turndoc::{DIFF_MAX_BYTES, TurnDocSource};
