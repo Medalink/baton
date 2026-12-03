@@ -246,7 +246,9 @@ The set of turns not yet on the server is derived from local refs and the server
 
 ### Daemon link
 
-The link task holds the one WebSocket. It reads `[machine] id` and `[server] url`, `token` or `token_file`, and optional `ca_file` from the user config once, when the daemon starts, so a change to them needs a daemon restart. With no `[server]` the daemon runs local-only and says so in its log. It reconnects with backoff, sends a heartbeat ping every 15 s and treats 45 s of silence as a dead link.
+The link task holds the one WebSocket. It reads `[machine] id` and `[server] url`, `token` or `token_file`, and optional `ca_file` and `max_upload_mbps` from the user config once, when the daemon starts, so a change to them needs a daemon restart. With no `[server]` the daemon runs local-only and says so in its log. It reconnects with backoff, sends a heartbeat ping every 15 s and treats 45 s of silence as a dead link.
+
+`max_upload_mbps` (a whole number of megabits per second, at least 1; unset means unlimited) caps how fast the link sends object frames. Each frame is flushed on its own and the next one waits until the average since the cap began is back under the limit, with a 100 ms allowance for timer granularity. Control messages are never delayed. While the link waits it keeps the session alive: it reads the server's messages, so a push that outlasts the 45 s silence check does not count as silence, and it sends its ping every 15 s. The cap changes nothing on the wire and does not limit what the daemon downloads. Without it the send path is as before.
 
 After `welcome` and the `more` `heads` messages that follow it, the link compares each enrolled project's local refs with the server's `heads`, per thread. A project added mid-session waits the same way for the `heads` that answers its `subscribe` (the server's `welcome` says it tags those; without the marker the project is compared at once, as before):
 

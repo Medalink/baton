@@ -64,6 +64,7 @@ struct RawServer {
     token: Option<String>,
     token_file: Option<String>,
     ca_file: Option<String>,
+    max_upload_mbps: Option<u32>,
 }
 
 /// The plug-in tables of the user config. `plugin_config` reads them; `UserConfig` only has to let them
@@ -283,6 +284,8 @@ pub struct ServerConfig {
     pub token: Token,
     /// A private CA to trust for `wss://`, on top of the system roots.
     pub ca_file: Option<PathBuf>,
+    /// Megabits per second the daemon may send objects at; unset means unlimited.
+    pub max_upload_mbps: Option<u32>,
 }
 
 impl ServerConfig {
@@ -300,10 +303,17 @@ impl ServerConfig {
                 ));
             }
         };
+        if raw.max_upload_mbps == Some(0) {
+            return Err(config_error(
+                path,
+                "[server] max_upload_mbps must be at least 1; leave it out for no limit",
+            ));
+        }
         Ok(Some(Self {
             url: ServerUrl::parse(&url).map_err(|e| config_error(path, e))?,
             token,
             ca_file: raw.ca_file.as_deref().map(expand_home),
+            max_upload_mbps: raw.max_upload_mbps,
         }))
     }
 }

@@ -7,6 +7,7 @@
 //! server's per-connection object pool needs.
 
 use super::connect::Ws;
+use super::pace::Pacer;
 use super::{Cmd, End, Projects};
 use crate::daemon::log::Log;
 use crate::daemon::writer::{Landed, Writer};
@@ -29,6 +30,7 @@ const BATCH: usize = 4 << 20;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const SILENCE: Duration = Duration::from_secs(45);
+const PACE_STEP: Duration = Duration::from_secs(1);
 const POOL_MAX: usize = 512 << 20;
 /// Times the server may ask for more objects for one `advance`.
 const MAX_NEEDS: u8 = 3;
@@ -89,6 +91,9 @@ struct Session<'a> {
     pending: VecDeque<In>,
     unsynced: BTreeSet<ProjectKey>,
     xfer: u32,
+    pacer: Option<Pacer>,
+    heard: Instant,
+    pinged: Instant,
 }
 
 async fn read_loop(mut stream: SplitStream<Ws>, tx: UnboundedSender<In>) {
@@ -130,6 +135,7 @@ pub async fn run(
     projects: &mut Projects,
     log: &Log,
     spill: Option<PathBuf>,
+    max_upload_mbps: Option<u32>,
 ) -> End {
     let (sink, stream) = ws.split();
     let (tx, inbox) = unbounded_channel();
@@ -156,6 +162,9 @@ pub async fn run(
         pending: VecDeque::new(),
         unsynced: BTreeSet::new(),
         xfer: 1,
+        pacer: max_upload_mbps.map(Pacer::new),
+        heard: Instant::now(),
+        pinged: Instant::now(),
     };
     let end = match session.serve(machine, rx).await {
         Ok(end) => end,
@@ -172,13 +181,23 @@ impl Session<'_> {
         self.xfer
     }
 
-    async fn send_frames(&mut self, frames: Vec<Vec<u8>>) -> Result<()> {
+    async fn send_frames(&mut self, frames: Vec<Vec<u8>>, paced: bool) -> Result<()> {
         let result = async {
             for frame in frames {
+                let len = frame.len();
+                if paced {
+                    self.pace().await?;
+                }
                 self.sink
                     .feed(Message::Binary(Bytes::from(frame)))
                     .await
                     .context("sending")?;
+                if paced {
+                    self.sink.flush().await.context("sending")?;
+                    if let Some(pacer) = self.pacer.as_mut() {
+                        pacer.sent(len);
+                    }
+                }
             }
             self.sink.flush().await.context("sending")
         }
@@ -220,8 +239,42 @@ impl Session<'_> {
         None
     }
 
+    async fn pace(&mut self) -> Result<()> {
+        loop {
+            self.keep_alive().await?;
+            let Some(wait) = self.pacer.as_ref().map(Pacer::wait) else {
+                return Ok(());
+            };
+            if wait.is_zero() {
+                return Ok(());
+            }
+            tokio::time::sleep(wait.min(PACE_STEP)).await;
+        }
+    }
+
+    async fn keep_alive(&mut self) -> Result<()> {
+        let queued = self.pending.len();
+        if let Some(err) = self.take_server_error() {
+            return Err(err);
+        }
+        if self.pending.len() > queued {
+            self.heard = Instant::now();
+        }
+        if self.heard.elapsed() > SILENCE {
+            return Err(anyhow!("the server has been silent for {SILENCE:?}"));
+        }
+        if self.pinged.elapsed() >= HEARTBEAT {
+            self.sink
+                .send(Message::Ping(Bytes::new()))
+                .await
+                .context("sending")?;
+            self.pinged = Instant::now();
+        }
+        Ok(())
+    }
+
     async fn send(&mut self, message: &Control) -> Result<()> {
-        self.send_frames(vec![encode_control(message)]).await
+        self.send_frames(vec![encode_control(message)], false).await
     }
 
     async fn send_objects(&mut self, xfer: u32, objects: &Stored) -> Result<()> {
@@ -229,7 +282,8 @@ impl Session<'_> {
         for (kind, id, bytes) in objects {
             frames.extend(encode_object(xfer, *kind, *id, bytes));
         }
-        self.send_frames(frames).await
+        let paced = self.pacer.is_some();
+        self.send_frames(frames, paced).await
     }
 
     async fn serve(&mut self, machine: &MachineId, rx: &mut UnboundedReceiver<Cmd>) -> Result<End> {
@@ -273,14 +327,14 @@ impl Session<'_> {
 
         let mut beat = interval(HEARTBEAT);
         beat.tick().await;
-        let mut heard = Instant::now();
+        self.heard = Instant::now();
         loop {
             if self.heads_due == 0 {
                 self.flush_syncs().await?;
             }
             tokio::select! {
                 event = self.next_event() => {
-                    heard = Instant::now();
+                    self.heard = Instant::now();
                     let Some(event) = event else { return Err(anyhow!("the reader stopped")) };
                     self.on_event(event).await?;
                     while let Some(event) = self.try_next_event() {
@@ -322,10 +376,11 @@ impl Session<'_> {
                     }
                 },
                 _ = beat.tick() => {
-                    if heard.elapsed() > SILENCE {
+                    if self.heard.elapsed() > SILENCE {
                         return Err(anyhow!("the server has been silent for {SILENCE:?}"));
                     }
                     self.sink.send(Message::Ping(Bytes::new())).await.context("sending")?;
+                    self.pinged = Instant::now();
                 }
             }
         }

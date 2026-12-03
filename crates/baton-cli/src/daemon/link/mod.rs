@@ -8,6 +8,7 @@
 //! `welcome` lists its heads, and what to push is whatever local refs say that the heads do not.
 
 mod connect;
+mod pace;
 mod session;
 
 use super::log::Log;
@@ -90,7 +91,16 @@ pub async fn run(
         let spill = new_spill_dir(&spill_base, "link").ok();
         let end = match opened {
             Ok(Ok(ws)) => {
-                session::run(ws, &machine, &mut rx, &mut projects, &log, spill.clone()).await
+                session::run(
+                    ws,
+                    &machine,
+                    &mut rx,
+                    &mut projects,
+                    &log,
+                    spill.clone(),
+                    server.max_upload_mbps,
+                )
+                .await
             }
             Ok(Err(e)) => End::Lost(format!("{e:#}")),
             Err(_) => End::Lost("timed out connecting".into()),
