@@ -221,7 +221,9 @@ impl Worker {
         let mut packer = Packer::start(&repo);
         loop {
             if packer.overdue() {
+                self.queued.fetch_add(1, Ordering::SeqCst);
                 log(&packer.run(&mut repo));
+                self.queued.fetch_sub(1, Ordering::SeqCst);
             }
             let job = match packer.wait() {
                 None => match jobs.recv() {
@@ -231,7 +233,9 @@ impl Worker {
                 Some(idle) => match jobs.recv_timeout(idle) {
                     Ok(job) => job,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
+                        self.queued.fetch_add(1, Ordering::SeqCst);
                         log(&packer.run(&mut repo));
+                        self.queued.fetch_sub(1, Ordering::SeqCst);
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
