@@ -74,6 +74,10 @@ impl SideRepo {
         command.arg("--git-dir").arg(&self.dir).args([
             "-c",
             "repack.writeBitmaps=false",
+            "-c",
+            "pack.threads=2",
+            "-c",
+            "pack.windowMemory=128m",
             "repack",
             "-d",
             "-q",
