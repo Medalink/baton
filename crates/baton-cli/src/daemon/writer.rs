@@ -9,11 +9,14 @@ use baton_core::{
     Stored, ThreadId, TipMove, TreeEdit, TreeId, TurnDraft, TurnId, TurnRecord, TurnVerdict,
     UnixMillis, Verdict, plan_ingest, store_ingest,
 };
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+
+const COMPARED_BASES: usize = 8;
 
 type Reply<T> = oneshot::Sender<Result<T>>;
 
@@ -275,8 +278,8 @@ impl Writer {
     }
 
     /// The objects of the turns after `known` up to the thread's tip, or `None` when there are none.
-    /// `bases` are turns the receiver holds; a thread's first turn is compared with the first one this
-    /// repo has, so a new thread sends only what differs from its siblings.
+    /// `bases` are turns the receiver holds; a thread's first turn is compared with the newest ones this
+    /// repo has that it differs from least, so a new thread sends only what differs from its siblings.
     pub async fn outgoing(
         &self,
         thread: ThreadId,
@@ -323,6 +326,40 @@ fn tips(repo: &SideRepo) -> Result<Vec<Tip>> {
     Ok(out)
 }
 
+fn closest_base(repo: &SideRepo, tip: TurnId, bases: &[TurnId]) -> Option<TreeId> {
+    let mut held: Vec<TurnRecord> = bases
+        .iter()
+        .filter_map(|turn| repo.read_turn(*turn).ok())
+        .collect();
+    if held.is_empty() {
+        return None;
+    }
+    let mut first = repo.read_turn(tip).ok()?;
+    while let Some(parent) = first.parent {
+        first = repo.read_turn(parent).ok()?;
+    }
+    if let Some(same) = held.iter().find(|record| record.tree == first.tree) {
+        return Some(same.tree);
+    }
+    held.sort_by_key(|record| std::cmp::Reverse(record.at));
+    let mut seen = HashSet::new();
+    held.retain(|record| seen.insert(record.tree));
+    held.truncate(COMPARED_BASES);
+    let mut closest = None;
+    for base in held {
+        let Ok(cost) = repo.objects_beyond(first.tree, base.tree) else {
+            continue;
+        };
+        if closest.is_none_or(|(least, _)| cost < least) {
+            closest = Some((cost, base.tree));
+        }
+        if cost == 0 {
+            break;
+        }
+    }
+    closest.map(|(_, tree)| tree)
+}
+
 fn outgoing(
     repo: &SideRepo,
     thread: &ThreadId,
@@ -336,10 +373,7 @@ fn outgoing(
     if Some(tip) == known {
         return Ok(None);
     }
-    let base_tree = bases
-        .iter()
-        .find_map(|turn| repo.read_turn(*turn).ok())
-        .map(|record| record.tree);
+    let base_tree = closest_base(repo, tip, bases);
     let ids: Vec<Oid> = repo
         .turn_objects(tip, known, base_tree)?
         .into_iter()

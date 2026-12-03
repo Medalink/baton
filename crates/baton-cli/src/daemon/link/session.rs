@@ -34,8 +34,6 @@ const POOL_MAX: usize = 512 << 20;
 const MAX_NEEDS: u8 = 3;
 /// Times a push may be retried after `stale` before the thread is left alone until its next turn.
 const MAX_STALE: u8 = 2;
-/// Candidate trees to diff a thread's first turn against.
-const BASES: usize = 8;
 
 type Key = (ProjectKey, ThreadId);
 
@@ -521,16 +519,12 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// Turns the server holds in this project, ours first, to diff a new thread's first turn against.
     fn bases(&self, project: &ProjectKey) -> Vec<TurnId> {
-        let mut found: Vec<(bool, TurnId)> = self
-            .heads
+        self.heads
             .iter()
             .filter(|(key, _)| &key.0 == project)
-            .map(|(_, (tip, owner))| (owner != &self.me, *tip))
-            .collect();
-        found.sort();
-        found.into_iter().take(BASES).map(|(_, tip)| tip).collect()
+            .map(|(_, (tip, _))| *tip)
+            .collect()
     }
 
     fn finish(&mut self, xfer: u32) -> Option<Flight> {

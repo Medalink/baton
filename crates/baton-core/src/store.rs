@@ -592,6 +592,19 @@ Baton-Verdict-Source: {source}
         Ok(out)
     }
 
+    /// How many objects `tree` holds that `base` lacks.
+    pub fn objects_beyond(&self, tree: TreeId, base: TreeId) -> Result<usize> {
+        let mut out = Vec::new();
+        self.new_in_tree(
+            tree.oid(),
+            Some(base.oid()),
+            &mut HashSet::new(),
+            &mut out,
+            0,
+        )?;
+        Ok(out.len())
+    }
+
     /// Reads objects in order until `budget` bytes are gathered, and reports how many ids it consumed.
     /// An id the repo lacks is consumed and skipped.
     pub fn read_batch(&self, ids: &[Oid], budget: usize) -> Result<(Stored, usize)> {
