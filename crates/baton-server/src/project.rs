@@ -10,7 +10,7 @@ use baton_core::{
     RefuseReason, SideRepo, Stored, ThreadId, TipMove, TurnId, Verdict, plan_ingest, store_ingest,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -52,7 +52,6 @@ pub struct Advance {
 
 enum Job {
     Advance(Advance, oneshot::Sender<Result<Outcome>>),
-    Heads(oneshot::Sender<Result<Vec<Head>>>),
     /// Reads objects until `budget` bytes are gathered and reports how many ids it consumed.
     Read(Vec<Oid>, usize, oneshot::Sender<Result<(Stored, usize)>>),
 }
@@ -182,9 +181,11 @@ impl Project {
         if !self.exists() {
             return Ok(Vec::new());
         }
-        let (tx, rx) = oneshot::channel();
-        self.submit(Job::Heads(tx))?;
-        rx.await.context("the project writer stopped")?
+        let key = self.key.clone();
+        let dir = self.dir.clone();
+        tokio::task::spawn_blocking(move || read_heads_off_writer(&key, &dir))
+            .await
+            .context("reading the heads")?
     }
 
     pub async fn read(&self, ids: Vec<Oid>, budget: usize) -> Result<(Stored, usize)> {
@@ -257,14 +258,6 @@ impl Worker {
                     let _ = reply.send(outcome);
                     survived
                 }
-                Job::Heads(reply) => {
-                    let heads = self.guarded(|| self.heads(&repo));
-                    let survived = heads.is_some();
-                    if let Some(heads) = heads {
-                        let _ = reply.send(heads);
-                    }
-                    survived
-                }
                 Job::Read(ids, budget, reply) => {
                     let read = self.guarded(|| repo.read_batch(&ids, budget).map_err(Into::into));
                     let survived = read.is_some();
@@ -304,22 +297,6 @@ impl Worker {
                 None
             }
         }
-    }
-
-    fn heads(&self, repo: &SideRepo) -> Result<Vec<Head>> {
-        let mut out = Vec::new();
-        for (thread, tip) in repo.tips()? {
-            match repo.read_turn(tip) {
-                Ok(record) => out.push(Head {
-                    project: self.key.clone(),
-                    thread,
-                    tip,
-                    owner: record.turn.draft.machine,
-                }),
-                Err(e) => log(&format!("project {} thread {thread}: {e}", self.key)),
-            }
-        }
-        Ok(out)
     }
 
     fn advance(&self, repo: &SideRepo, request: Advance) -> Result<Outcome> {
@@ -381,6 +358,23 @@ impl Worker {
         }));
         Ok(Outcome::Advanced)
     }
+}
+
+fn read_heads_off_writer(key: &ProjectKey, dir: &Path) -> Result<Vec<Head>> {
+    let repo = SideRepo::open_existing(dir)?;
+    let mut out = Vec::new();
+    for (thread, tip) in repo.tips()? {
+        match repo.read_turn(tip) {
+            Ok(record) => out.push(Head {
+                project: key.clone(),
+                thread,
+                tip,
+                owner: record.turn.draft.machine,
+            }),
+            Err(e) => log(&format!("project {key} thread {thread}: {e}")),
+        }
+    }
+    Ok(out)
 }
 
 /// Everything an advance must satisfy before anything is stored: the tip it continues, the objects it
