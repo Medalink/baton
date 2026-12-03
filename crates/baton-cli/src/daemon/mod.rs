@@ -589,7 +589,7 @@ pub fn run() -> Result<()> {
         .write(true)
         .open(dirs.lock_file())?;
     if lock.try_lock().is_err() {
-        return Ok(());
+        std::process::exit(75);
     }
     let log = Arc::new(Log::open(&dirs.log_file())?);
     log.line(&format!("daemon starting pid={}", std::process::id()));
