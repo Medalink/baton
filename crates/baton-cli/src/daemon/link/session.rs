@@ -376,6 +376,9 @@ impl Session<'_> {
                     }
                 },
                 _ = beat.tick() => {
+                    if !self.pending.is_empty() || !self.inbox.is_empty() {
+                        self.heard = Instant::now();
+                    }
                     if self.heard.elapsed() > SILENCE {
                         return Err(anyhow!("the server has been silent for {SILENCE:?}"));
                     }
