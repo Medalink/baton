@@ -15,6 +15,7 @@ anyhow = "1"
 baton-core = { path = "../baton-core" }
 baton-server = { path = "../baton-server" }
 clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 notify = "8"

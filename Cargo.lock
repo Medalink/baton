@@ -107,6 +107,7 @@ dependencies = [
  "baton-core",
  "baton-server",
  "clap",
+ "crossbeam-channel",
  "futures-util",
  "getrandom 0.4.3",
  "libc",

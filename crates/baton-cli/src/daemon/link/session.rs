@@ -7,7 +7,7 @@
 //! server's per-connection object pool needs.
 
 use super::connect::Ws;
-use super::{Cmd, End, Projects};
+use super::{Cmd, End, Handoff, Key, Projects};
 use crate::daemon::log::Log;
 use crate::daemon::writer::{Landed, Writer};
 use anyhow::{Context, Result, anyhow};
@@ -34,8 +34,7 @@ const POOL_MAX: usize = 512 << 20;
 const MAX_NEEDS: u8 = 3;
 /// Times a push may be retried after `stale` before the thread is left alone until its next turn.
 const MAX_STALE: u8 = 2;
-
-type Key = (ProjectKey, ThreadId);
+const FOLLOW_BATCH: usize = 16;
 
 fn pooled(spill: &Option<PathBuf>) -> Pool {
     spill
@@ -81,6 +80,8 @@ struct Session<'a> {
     /// Tips the server refused for good, so they are not offered again until the thread moves on.
     blocked: HashMap<Key, TurnId>,
     follows: HashMap<Key, Follow>,
+    dirty: BTreeSet<Key>,
+    follows_due: BTreeSet<(ProjectKey, ThreadId, TurnId)>,
     /// The threads of the `want`s sent, oldest first. The server answers them in order, and its
     /// `objects_sent` carries its own transfer number, so order is the only thing that pairs them.
     waiting: VecDeque<Key>,
@@ -123,14 +124,15 @@ async fn read_loop(mut stream: SplitStream<Ws>, tx: UnboundedSender<In>) {
     let _ = tx.send(In::Closed(closed));
 }
 
-pub async fn run(
-    ws: Ws,
-    machine: &MachineId,
-    rx: &mut UnboundedReceiver<Cmd>,
-    projects: &mut Projects,
-    log: &Log,
-    spill: Option<PathBuf>,
-) -> End {
+pub async fn run(ws: Ws, handoff: Handoff<'_>) -> End {
+    let Handoff {
+        machine,
+        rx,
+        projects,
+        dirty,
+        log,
+        spill,
+    } = handoff;
     let (sink, stream) = ws.split();
     let (tx, inbox) = unbounded_channel();
     let reader = tokio::spawn(read_loop(stream, tx));
@@ -150,6 +152,8 @@ pub async fn run(
         stale: HashMap::new(),
         blocked: HashMap::new(),
         follows: HashMap::new(),
+        dirty,
+        follows_due: BTreeSet::new(),
         waiting: VecDeque::new(),
         pool: pooled(&spill),
         spill,
@@ -270,6 +274,9 @@ impl Session<'_> {
             self.me,
             self.projects.len()
         ));
+        for key in std::mem::take(&mut self.dirty) {
+            self.push(&key).await?;
+        }
 
         let mut beat = interval(HEARTBEAT);
         beat.tick().await;
@@ -277,6 +284,10 @@ impl Session<'_> {
         loop {
             if self.heads_due == 0 {
                 self.flush_syncs().await?;
+                for key in std::mem::take(&mut self.dirty) {
+                    self.push(&key).await?;
+                }
+                self.run_follow_batch().await?;
             }
             tokio::select! {
                 event = self.next_event() => {
@@ -321,6 +332,7 @@ impl Session<'_> {
                         }
                     }
                 },
+                _ = tokio::time::sleep(Duration::from_millis(20)), if !self.follows_due.is_empty() => {}
                 _ = beat.tick() => {
                     if !self.pending.is_empty() || !self.inbox.is_empty() {
                         heard = Instant::now();
@@ -332,6 +344,22 @@ impl Session<'_> {
                 }
             }
         }
+    }
+
+    async fn run_follow_batch(&mut self) -> Result<()> {
+        for _ in 0..FOLLOW_BATCH {
+            let Some((project, thread, tip)) = self.follows_due.pop_first() else {
+                return Ok(());
+            };
+            let key = (project.clone(), thread.clone());
+            match self.heads.get(&key) {
+                Some((tip, owner)) if *owner == self.me => self.push(&key).await?,
+                Some((tip, _)) => self.follow(key, *tip).await?,
+                None if self.projects.contains_key(&project) => self.follow(key, tip).await?,
+                None => {}
+            }
+        }
+        Ok(())
     }
 
     async fn on_event(&mut self, event: In) -> Result<()> {
@@ -661,18 +689,21 @@ impl Session<'_> {
             .filter(|(key, _)| &key.0 == project)
             .map(|(key, (tip, owner))| (key.1.clone(), *tip, owner.clone()))
             .collect();
+        for mine in &tips {
+            let known = theirs.iter().any(|(thread, ..)| *thread == mine.thread);
+            if mine.owner == self.me && !known {
+                self.push(&(project.clone(), mine.thread.clone())).await?;
+            }
+        }
         for (thread, tip, owner) in &theirs {
             let key = (project.clone(), thread.clone());
             match local.get(thread) {
                 Some(mine) if mine.tip == *tip => {}
                 Some(_) if *owner == self.me => self.push(&key).await?,
-                _ => self.follow(key, *tip).await?,
-            }
-        }
-        for mine in &tips {
-            let known = theirs.iter().any(|(thread, ..)| *thread == mine.thread);
-            if mine.owner == self.me && !known {
-                self.push(&(project.clone(), mine.thread.clone())).await?;
+                _ => {
+                    self.follows_due
+                        .insert((project.clone(), thread.clone(), *tip));
+                }
             }
         }
         Ok(())

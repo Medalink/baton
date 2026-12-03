@@ -254,7 +254,7 @@ After `welcome` and the `more` `heads` messages that follow it, the link compare
 - The server head's owner is another machine and the local tip differs: follow. The objects of the new tip arrive ahead of `moved` when small, and the rest are asked for with `want`, one round per missing layer. The turns are stored and the local ref moves only to a tip that continues the local one. Anything else is logged as `sync: not following <thread>: <why>` and left alone.
 - A new local turn on a thread whose server head belongs to another machine is not pushed. The daemon logs `sync: <thread> belongs to <owner>; its turns recorded here stay on this machine`, so an honest client is never refused with `not_owner`. The server hands a thread over only when an operator points its ref at another machine's turn.
 
-Pushes and follows share the one connection and the daemon's own writer tasks, so the path from hook to a second machine is local IPC, commit, `advance`, server fan-out, and the follower's store, with no polling between the machines.
+Pushes and follows share the one connection and the daemon's own writer tasks, so the path from hook to a second machine is local IPC, commit, `advance`, server fan-out, and the follower's store, with no polling between the machines. A machine's own turns never wait behind its follows: after `welcome` (and for a turn recorded while the link was down, right after `welcome` before the heads stream in) every push of a thread this machine owns goes out before the first follow of another machine's thread.
 
 ## Plug-ins
 

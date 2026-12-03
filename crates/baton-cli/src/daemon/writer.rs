@@ -12,7 +12,7 @@ use baton_core::{
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -82,7 +82,10 @@ enum Job {
 
 #[derive(Clone)]
 pub struct Writer {
-    tx: Sender<Job>,
+    /// Turn commits, pushes and reads; always served before `slow`.
+    fast: crossbeam_channel::Sender<Job>,
+    /// The follow ingest backlog, which a big download fills for a long time.
+    slow: crossbeam_channel::Sender<Job>,
 }
 
 fn gone() -> Error {
@@ -93,7 +96,8 @@ impl Writer {
     /// Starts the writer thread and returns once the repo is open (or has failed to open). After each
     /// turn it commits, it tells `link` which thread moved.
     pub fn spawn(dir: PathBuf, project: ProjectKey, link: Link, log: Arc<Log>) -> Result<Self> {
-        let (tx, rx) = channel::<Job>();
+        let (fast_tx, fast_rx) = crossbeam_channel::unbounded::<Job>();
+        let (slow_tx, slow_rx) = crossbeam_channel::unbounded::<Job>();
         let (ready_tx, ready_rx) = sync_channel(1);
         std::thread::Builder::new()
             .name("baton-writer".into())
@@ -118,21 +122,21 @@ impl Writer {
                     {
                         log.line(&line);
                     }
-                    let job = match packer.wait() {
-                        None => match rx.recv() {
+                    let job = crossbeam_channel::select! {
+                        recv(fast_rx) -> job => match job {
                             Ok(job) => job,
                             Err(_) => return,
                         },
-                        Some(idle) => match rx.recv_timeout(idle) {
+                        recv(slow_rx) -> job => match job {
                             Ok(job) => job,
-                            Err(RecvTimeoutError::Timeout) => {
-                                if let Some(line) = packer.run(&mut repo) {
-                                    log.line(&line);
-                                }
-                                continue;
-                            }
-                            Err(RecvTimeoutError::Disconnected) => return,
+                            Err(_) => return,
                         },
+                        default(packer.wait().unwrap_or(Duration::from_secs(3600))) => {
+                            if let Some(line) = packer.run(&mut repo) {
+                                log.line(&line);
+                            }
+                            continue;
+                        }
                     };
                     let stored = matches!(
                         job,
@@ -209,12 +213,15 @@ impl Writer {
             })
             .map_err(|e| Error::Refused(format!("starting the writer thread: {e}")))?;
         ready_rx.recv().map_err(|_| gone())??;
-        Ok(Self { tx })
+        Ok(Self {
+            fast: fast_tx,
+            slow: slow_tx,
+        })
     }
 
     pub fn has_tree(&self, tree: TreeId) -> bool {
         let (reply, answer) = sync_channel(1);
-        self.tx.send(Job::HasTree(tree, reply)).is_ok() && answer.recv().unwrap_or(false)
+        self.fast.send(Job::HasTree(tree, reply)).is_ok() && answer.recv().unwrap_or(false)
     }
 
     /// Stores `blobs`, applies `edits` to `base`, and returns the new tree and how long that took.
@@ -225,7 +232,7 @@ impl Writer {
         edits: Vec<TreeEdit>,
     ) -> Result<(TreeId, Duration)> {
         let (reply, answer) = sync_channel(1);
-        self.tx
+        self.fast
             .send(Job::Apply {
                 base,
                 blobs,
@@ -243,7 +250,7 @@ impl Writer {
         at: UnixMillis,
     ) -> Result<(TurnRecord, StageTimes)> {
         let (reply, answer) = sync_channel(1);
-        self.tx
+        self.fast
             .send(Job::Commit {
                 tree,
                 draft,
@@ -263,7 +270,7 @@ impl Writer {
         source: &'static str,
     ) -> Result<()> {
         let (reply, answer) = sync_channel(1);
-        self.tx
+        self.fast
             .send(Job::StoreVerdict {
                 turn,
                 verdict: Box::new(verdict),
@@ -276,7 +283,13 @@ impl Writer {
 
     async fn ask<T>(&self, job: impl FnOnce(Reply<T>) -> Job) -> Result<T> {
         let (reply, answer) = oneshot::channel();
-        self.tx.send(job(reply)).map_err(|_| gone())?;
+        self.fast.send(job(reply)).map_err(|_| gone())?;
+        answer.await.map_err(|_| gone())?
+    }
+
+    async fn ask_slow<T>(&self, job: impl FnOnce(Reply<T>) -> Job) -> Result<T> {
+        let (reply, answer) = oneshot::channel();
+        self.slow.send(job(reply)).map_err(|_| gone())?;
         answer.await.map_err(|_| gone())?
     }
 
@@ -309,7 +322,7 @@ impl Writer {
     }
 
     pub async fn ingest(&self, thread: ThreadId, new: TurnId, pool: Pool) -> Result<Landed> {
-        self.ask(|reply| Job::Ingest {
+        self.ask_slow(|reply| Job::Ingest {
             thread,
             new,
             pool,
