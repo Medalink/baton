@@ -220,28 +220,41 @@ impl Worker {
             }
         };
         let mut packer = Packer::start(&repo);
+        let mut packing = false;
         loop {
-            if packer.overdue() {
-                self.queued.fetch_add(1, Ordering::SeqCst);
-                log(&packer.run(&mut repo));
-                self.queued.fetch_sub(1, Ordering::SeqCst);
+            if let Some(line) = packer.poll(&mut repo) {
+                log(&line);
+            }
+            if packer.overdue()
+                && let Some(line) = packer.run(&mut repo)
+            {
+                log(&line);
             }
             let job = match packer.wait() {
                 None => match jobs.recv() {
-                    Ok(job) => job,
+                    Ok(job) => Some(job),
                     Err(_) => return,
                 },
                 Some(idle) => match jobs.recv_timeout(idle) {
-                    Ok(job) => job,
+                    Ok(job) => Some(job),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        self.queued.fetch_add(1, Ordering::SeqCst);
-                        log(&packer.run(&mut repo));
-                        self.queued.fetch_sub(1, Ordering::SeqCst);
-                        continue;
+                        if let Some(line) = packer.run(&mut repo) {
+                            log(&line);
+                        }
+                        None
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 },
             };
+            if packer.busy() != packing {
+                packing = packer.busy();
+                if packing {
+                    self.queued.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.queued.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let Some(job) = job else { continue };
             let stored = matches!(job, Job::Advance(..));
             let survived = match job {
                 Job::Advance(request, reply) => {

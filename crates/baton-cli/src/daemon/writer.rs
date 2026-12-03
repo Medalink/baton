@@ -110,8 +110,13 @@ impl Writer {
                 };
                 let mut packer = Packer::start(&repo);
                 loop {
-                    if packer.overdue() {
-                        log.line(&packer.run(&mut repo));
+                    if let Some(line) = packer.poll(&mut repo) {
+                        log.line(&line);
+                    }
+                    if packer.overdue()
+                        && let Some(line) = packer.run(&mut repo)
+                    {
+                        log.line(&line);
                     }
                     let job = match packer.wait() {
                         None => match rx.recv() {
@@ -121,7 +126,9 @@ impl Writer {
                         Some(idle) => match rx.recv_timeout(idle) {
                             Ok(job) => job,
                             Err(RecvTimeoutError::Timeout) => {
-                                log.line(&packer.run(&mut repo));
+                                if let Some(line) = packer.run(&mut repo) {
+                                    log.line(&line);
+                                }
                                 continue;
                             }
                             Err(RecvTimeoutError::Disconnected) => return,

@@ -1,13 +1,15 @@
 use super::SideRepo;
-use crate::error::{Error, IoContext, Result};
+use crate::error::{Error, Result};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const LOOSE_WANTED: usize = 6_700;
 const LOOSE_OVERDUE: usize = 16 * LOOSE_WANTED;
 const PACKS_MAX: usize = 50;
 const IDLE: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(200);
 const RETRY: Duration = Duration::from_secs(600);
 
 /// Loose objects and packs in a repo. The loose count is git's own `gc.auto` estimate: the objects in
@@ -49,6 +51,36 @@ fn load(dir: &Path) -> PackLoad {
     PackLoad { loose, packs }
 }
 
+fn remove_unfinished_packs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir.join("objects").join("pack")) else {
+        return;
+    };
+    for entry in entries.filter_map(std::result::Result::ok) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("tmp_") || name.starts_with(".tmp-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+struct Running {
+    child: Child,
+    said: Option<JoinHandle<String>>,
+    before: PackLoad,
+    consolidated: bool,
+    started: Instant,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 impl SideRepo {
     fn reopen(&mut self) -> Result<()> {
         self.repo =
@@ -60,16 +92,10 @@ impl SideRepo {
         load(&self.dir)
     }
 
-    /// Packs the loose objects that a ref reaches into one new pack and removes the loose copies. Past
-    /// 50 packs it rewrites everything into one, keeping unreachable objects. Nothing is ever pruned.
-    /// `Ok(None)` means there is no `git` to run.
-    pub fn pack(&mut self) -> Result<Option<PackReport>> {
-        let started = Instant::now();
+    fn start_pack(&mut self) -> Result<Option<Running>> {
+        remove_unfinished_packs(&self.dir);
         let before = load(&self.dir);
         let consolidated = before.packs > PACKS_MAX;
-        if consolidated {
-            self.reopen()?;
-        }
         let mut command = Command::new("git");
         command.arg("--git-dir").arg(&self.dir).args([
             "-c",
@@ -85,29 +111,67 @@ impl SideRepo {
         if consolidated {
             command.args(["-a", "-k"]);
         }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
+            if consolidated {
+                self.reopen()?;
+            }
         }
-        let output = command.output();
-        self.reopen()?;
-        let output = match output {
-            Ok(output) => output,
+        let mut child = match command.spawn() {
+            Ok(child) => child,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).ctx(|| "starting git".into()),
+            Err(e) => return Err(Error::Git(format!("starting git: {e}"))),
         };
-        if !output.status.success() {
-            let said = String::from_utf8_lossy(&output.stderr);
-            let said: String = said.trim().chars().take(400).collect();
-            return Err(Error::Git(format!("repack {}: {said}", output.status)));
-        }
-        Ok(Some(PackReport {
+        let said = child.stderr.take().map(|mut stderr| {
+            std::thread::spawn(move || {
+                let mut said = String::new();
+                let _ = std::io::Read::read_to_string(&mut stderr, &mut said);
+                said
+            })
+        });
+        let mut running = Running {
+            child,
+            said,
             before,
-            after: load(&self.dir),
             consolidated,
-            took: started.elapsed(),
+            started: Instant::now(),
+        };
+        if cfg!(windows) && consolidated {
+            let _ = running.child.wait();
+        }
+        Ok(Some(running))
+    }
+
+    fn end_pack(&mut self, running: &mut Running) -> Option<Result<PackReport>> {
+        let status = match running.child.try_wait() {
+            Ok(None) => return None,
+            Ok(Some(status)) => status,
+            Err(e) => return Some(Err(Error::Git(format!("waiting for git: {e}")))),
+        };
+        if let Err(e) = self.reopen() {
+            return Some(Err(e));
+        }
+        let said = running
+            .said
+            .take()
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            let said: String = said.trim().chars().take(400).collect();
+            return Some(Err(Error::Git(format!("repack {status}: {said}"))));
+        }
+        Some(Ok(PackReport {
+            before: running.before,
+            after: load(&self.dir),
+            consolidated: running.consolidated,
+            took: running.started.elapsed(),
         }))
     }
 }
@@ -119,15 +183,23 @@ enum State {
     Overdue,
 }
 
-/// Decides when a writer thread packs its repo. A writer calls `wrote` after each job that stored
-/// objects, waits for the next job with `wait`, and runs `run` when the wait ends with nothing to do or
-/// `overdue` says so.
+/// Decides when a writer thread packs its repo, and runs the pack as a separate `git repack` so the
+/// writer keeps serving jobs meanwhile. A writer calls `wrote` after each job that stored objects, waits
+/// for the next job with `wait`, calls `run` when the wait ends with nothing to do or `overdue` says so,
+/// and calls `poll` before each job to learn when a pack has ended.
+///
+/// A pack takes the loose objects that a ref reaches into one new pack and removes their loose copies;
+/// past 50 packs it rewrites everything into one, keeping unreachable objects. Nothing is ever pruned.
+/// Objects written while it runs stay loose for the next pack. On Windows the rewrite into one blocks the
+/// writer, since git cannot delete a pack the writer has mapped. Dropping the packer kills a running
+/// pack; git then leaves a temporary file, which the next pack deletes, and every loose object in place.
 pub struct Packer {
     state: State,
     residual: usize,
     blocked_until: Option<Instant>,
     held: bool,
     off: bool,
+    running: Option<Running>,
 }
 
 impl Packer {
@@ -139,6 +211,7 @@ impl Packer {
             blocked_until: None,
             held: false,
             off: false,
+            running: None,
         };
         packer.wrote(repo);
         if packer.state == State::Overdue {
@@ -147,7 +220,7 @@ impl Packer {
         packer
     }
 
-    /// Objects were stored that no ref reaches yet, so packing waits for the next `wrote`.
+    /// Objects were stored that no ref reaches yet, so no pack starts until the next `wrote`.
     pub fn hold(&mut self) {
         self.held = true;
     }
@@ -156,6 +229,7 @@ impl Packer {
     pub fn wrote(&mut self, repo: &SideRepo) {
         self.held = false;
         if self.off
+            || self.running.is_some()
             || self
                 .blocked_until
                 .is_some_and(|until| Instant::now() < until)
@@ -173,21 +247,53 @@ impl Packer {
         };
     }
 
-    /// How long to wait for a job before packing, or `None` to wait for as long as it takes.
+    /// How long to wait for a job before calling `run` or `poll`, or `None` to wait for as long as it takes.
     pub fn wait(&self) -> Option<Duration> {
+        if self.running.is_some() {
+            return Some(POLL);
+        }
         (self.state != State::Fine && !self.held).then_some(IDLE)
     }
 
     pub fn overdue(&self) -> bool {
-        self.state == State::Overdue && !self.held
+        self.running.is_none() && self.state == State::Overdue && !self.held
     }
 
-    /// Packs now. The returned line is for the log.
-    pub fn run(&mut self, repo: &mut SideRepo) -> String {
+    /// A pack is running.
+    pub fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Starts a pack unless one is running or none is wanted. The returned line is for the log.
+    pub fn run(&mut self, repo: &mut SideRepo) -> Option<String> {
+        if self.running.is_some() || self.state == State::Fine || self.held {
+            return None;
+        }
         self.state = State::Fine;
+        match repo.start_pack() {
+            Ok(Some(running)) => {
+                self.running = Some(running);
+                self.poll(repo)
+            }
+            Ok(None) => {
+                self.off = true;
+                Some(format!(
+                    "git was not found, so {} stays loose",
+                    repo.dir().display()
+                ))
+            }
+            Err(e) => Some(self.failed(repo, &e)),
+        }
+    }
+
+    /// Ends a pack that has finished. The returned line is for the log.
+    pub fn poll(&mut self, repo: &mut SideRepo) -> Option<String> {
+        let running = self.running.as_mut()?;
+        let ended = repo.end_pack(running)?;
+        self.running = None;
         let name = repo.dir().display().to_string();
-        match repo.pack() {
-            Ok(Some(report)) => {
+        Some(match ended {
+            Ok(report) => {
                 self.residual = report.after.loose;
                 format!(
                     "packed {name}: loose objects ~{} -> ~{}, packs {} -> {}{} in {} ms",
@@ -203,14 +309,15 @@ impl Packer {
                     report.took.as_millis()
                 )
             }
-            Ok(None) => {
-                self.off = true;
-                format!("git was not found, so {name} stays loose")
-            }
-            Err(e) => {
-                self.blocked_until = Some(Instant::now() + RETRY);
-                format!("packing {name} failed, trying again in 10 minutes: {e}")
-            }
-        }
+            Err(e) => self.failed(repo, &e),
+        })
+    }
+
+    fn failed(&mut self, repo: &SideRepo, e: &Error) -> String {
+        self.blocked_until = Some(Instant::now() + RETRY);
+        format!(
+            "packing {} failed, trying again in 10 minutes: {e}",
+            repo.dir().display()
+        )
     }
 }
