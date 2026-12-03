@@ -402,7 +402,7 @@ The per-turn statistics are cached in `report-cache/<project>.bin` under baton's
 
 `e2e/enroll.sh` covers enrollment by project key: a listed repository enrolled by its first hook from a linked worktree, an unlisted one not, a config edit that adds a key with no restart, one that removes it, an opt-out by `unenroll --repo` that survives a daemon restart and is undone by `enroll --repo`, a repo config that cannot list anything, a remote that is changed or renamed, and the watch cap.
 
-`e2e/sync.sh` starts real `baton serve` and `baton daemon` processes under a temp dir, each machine with its own `BATON_HOME` and its own clone, on loopback ports from `BATON_E2E_PORT` (default 47880). It never reads or writes the user's real baton dirs, and a final scenario checks that they are untouched.
+`e2e/sync.sh` starts real `baton serve` and `baton daemon` processes under a temp dir, each machine with its own `BATON_HOME` and its own clone, on loopback ports from `BATON_E2E_PORT` (default 28880). It never reads or writes the user's real baton dirs, and a final scenario checks that they are untouched.
 
 ## Decisions
 

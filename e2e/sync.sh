@@ -7,7 +7,7 @@
 #   BATON_E2E_BIG_REPO=/path/to/a/large/repo   the tree copied for the latency run (git archive HEAD); without it
 #                                   the latency run is skipped, except on the owner's Windows box
 #   BATON_E2E_TURNS=100             turns timed in the latency run
-#   BATON_E2E_PORT=47880            the main server; the TLS, command-auth and raw-wire servers take the next three
+#   BATON_E2E_PORT=28880            the main server; the TLS, command-auth and raw-wire servers take the next three
 #   BATON_E2E_BURST=30              threads in the burst
 #   BATON_E2E_KILL_ROUNDS=8         times the server is killed mid-push
 #
@@ -27,7 +27,7 @@ BIN=${BATON_BIN:-$root/target/release/baton$exe}
 BIG_REPO=${BATON_E2E_BIG_REPO:-}
 [[ -z $BIG_REPO && -n $exe ]] && BIG_REPO=E:/Dev/Laravel/iris # the owner's Windows default; elsewhere the latency run is skipped unless set
 TURNS=${BATON_E2E_TURNS:-100}
-PORT=${BATON_E2E_PORT:-47880}
+PORT=${BATON_E2E_PORT:-28880}
 BURST=${BATON_E2E_BURST:-30}
 KILL_ROUNDS=${BATON_E2E_KILL_ROUNDS:-8}
 OFFLINE_TURNS=5

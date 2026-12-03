@@ -16,7 +16,7 @@ Run what the flow gate runs (`flows/baton.toml` in roster):
 
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`
-- For code a suite covers: `cargo build --release --locked -p baton-cli`, then `BATON_BIN=target/release/baton bash e2e/<suite>.sh` (`baton.exe` on Windows). `sync.sh` opens ports from 47880 up. `unix.sh` checks nothing on Windows.
+- For code a suite covers: `cargo build --release --locked -p baton-cli`, then `BATON_BIN=target/release/baton bash e2e/<suite>.sh` (`baton.exe` on Windows). `sync.sh` opens ports from 28880 up. `unix.sh` checks nothing on Windows.
 
 Write no unit or feature tests. The e2e suites are the real-binary checks.
 
