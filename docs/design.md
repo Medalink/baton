@@ -243,7 +243,7 @@ The set of turns not yet on the server is derived from local refs and the server
 
 The link task holds the one WebSocket. It reads `[machine] id` and `[server] url`, `token` or `token_file`, and optional `ca_file` from the user config once, when the daemon starts, so a change to them needs a daemon restart. With no `[server]` the daemon runs local-only and says so in its log. It reconnects with backoff, sends a heartbeat ping every 15 s and treats 45 s of silence as a dead link.
 
-After `welcome` the link compares each enrolled project's local refs with the server's `heads`, per thread:
+After `welcome` and the `more` `heads` messages that follow it, the link compares each enrolled project's local refs with the server's `heads`, per thread:
 
 - The server has no head and the local tip's `Baton-Machine` is this machine, or the server head's owner is this machine and differs from the local tip: push. The turns the server lacks go oldest first, in batches of at most 4 MiB, as objects and then `advance`. A `need` is answered with the objects it lists and the same `advance`, at most 3 times per advance. A `stale` takes the server's `current` as the new base and is retried at most twice. A `stale` whose `current` is the pushed tip is a success whose answer was lost. Any other refusal is logged with its `detail` and that tip is not sent again until a newer turn exists.
 - The server head's owner is another machine and the local tip differs: follow. The objects of the new tip arrive ahead of `moved` when small, and the rest are asked for with `want`, one round per missing layer. The turns are stored and the local ref moves only to a tip that continues the local one. Anything else is logged as `sync: not following <thread>: <why>` and left alone.

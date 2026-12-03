@@ -65,10 +65,10 @@ A session names at most 256 distinct projects in all its messages together, acro
 ### Server to client
 
 ```json
-{"t":"welcome","proto":1,"machine":"laptop","limits":{"max_frame":1049600,"max_object":67108864},"heads":[{"project":"github.com/acme/app","thread":"3f2a9c","tip":"<commit id>","owner":"laptop"}]}
+{"t":"welcome","proto":1,"machine":"laptop","limits":{"max_frame":1049600,"max_object":67108864},"heads":[{"project":"github.com/acme/app","thread":"3f2a9c","tip":"<commit id>","owner":"laptop"}],"more":0}
 ```
 
-`machine` is the authoritative machine id from auth, and the client uses it as its own from then on. `heads` lists every thread tip in the projects the client named, so a reconnecting client knows which local turns the server lacks. `owner` is the `Baton-Machine` trailer of the tip. More than 1,000 heads continue in `{"t":"heads","heads":[...]}` messages, which also answer `subscribe`.
+`machine` is the authoritative machine id from auth, and the client uses it as its own from then on. `heads` lists every thread tip in the projects the client named, so a reconnecting client knows which local turns the server lacks. `owner` is the `Baton-Machine` trailer of the tip. More than 1,000 heads continue in `{"t":"heads","heads":[...]}` messages, which also answer `subscribe`. `more` is the number of `heads` messages that follow `welcome` (absent means 0), and the client compares its threads with the server only after all of them have arrived, because a thread whose head has not arrived yet looks new and would be pushed in full.
 
 ```json
 {"t":"advanced","xfer":7,"thread":"3f2a9c","new":"<commit id>"}

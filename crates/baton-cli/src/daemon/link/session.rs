@@ -73,6 +73,7 @@ struct Session<'a> {
     me: MachineId,
     /// What the server holds, from `welcome`, `heads`, `advanced` and `moved`.
     heads: HashMap<Key, (TurnId, MachineId)>,
+    heads_due: usize,
     flights: HashMap<u32, Flight>,
     busy: HashMap<Key, u32>,
     again: BTreeSet<Key>,
@@ -140,6 +141,7 @@ pub async fn run(
         log,
         me: machine.clone(),
         heads: HashMap::new(),
+        heads_due: 0,
         flights: HashMap::new(),
         busy: HashMap::new(),
         again: BTreeSet::new(),
@@ -240,8 +242,14 @@ impl Session<'_> {
             .await
             .map_err(|_| anyhow!("the server did not answer hello"))?;
         match first {
-            Some(In::Control(Control::Welcome { machine, heads, .. })) => {
+            Some(In::Control(Control::Welcome {
+                machine,
+                heads,
+                more,
+                ..
+            })) => {
                 self.me = machine;
+                self.heads_due = more;
                 self.on_heads(heads);
                 for project in self.projects.keys().cloned().collect::<Vec<_>>() {
                     self.unsynced.insert(project);
@@ -263,7 +271,9 @@ impl Session<'_> {
         beat.tick().await;
         let mut heard = Instant::now();
         loop {
-            self.flush_syncs().await?;
+            if self.heads_due == 0 {
+                self.flush_syncs().await?;
+            }
             tokio::select! {
                 event = self.next_event() => {
                     heard = Instant::now();
@@ -336,6 +346,7 @@ impl Session<'_> {
     async fn on_control(&mut self, control: Control) -> Result<()> {
         match control {
             Control::Heads { heads } => {
+                self.heads_due = self.heads_due.saturating_sub(1);
                 self.on_heads(heads);
                 Ok(())
             }

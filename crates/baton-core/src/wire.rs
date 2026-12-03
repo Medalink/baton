@@ -164,6 +164,8 @@ pub enum Control {
         machine: MachineId,
         limits: Limits,
         heads: Vec<Head>,
+        #[serde(default)]
+        more: usize,
     },
     Heads {
         heads: Vec<Head>,

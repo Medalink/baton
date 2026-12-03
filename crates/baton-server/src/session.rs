@@ -315,11 +315,13 @@ where
                     heads.extend(self.subscribe(&project).await?);
                 }
                 let mut chunks = heads.chunks(HEADS_PER_MESSAGE).map(<[Head]>::to_vec);
+                let first = chunks.next().unwrap_or_default();
                 let welcome = Control::Welcome {
                     proto: PROTO,
                     machine: self.identity.machine.clone(),
                     limits: Limits::default(),
-                    heads: chunks.next().unwrap_or_default(),
+                    heads: first,
+                    more: chunks.len(),
                 };
                 let mut frames = vec![encode_control(&welcome)];
                 frames.extend(chunks.map(|heads| encode_control(&Control::Heads { heads })));
