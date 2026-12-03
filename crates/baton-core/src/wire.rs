@@ -166,9 +166,13 @@ pub enum Control {
         heads: Vec<Head>,
         #[serde(default)]
         more: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tags_heads: bool,
     },
     Heads {
         heads: Vec<Head>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectKey>,
     },
     Advanced {
         xfer: u32,

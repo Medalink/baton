@@ -302,7 +302,8 @@ start_server() { # start_server tag data port [serve args...]
   before=$(grep -cE 'listening on wss?://' "$log" 2>/dev/null || true)
   "$BIN" serve --data "$data" --listen "127.0.0.1:$port" --trace "$@" 2>>"$log" &
   SERVER_PID[$tag]=$(native_pid $!)
-  await "server $tag listens on $port" 10000 server_listening "$log" "${before:-0}"
+  await "server $tag listens on $port" 10000 server_listening "$log" "${before:-0}" ||
+    { echo "  -- $log tail:"; tail -5 "$log" | sed 's/^/  | /'; }
 }
 
 stop_server() { # stop_server tag
@@ -544,6 +545,34 @@ contains "A's daemon logged the loss and the reconnect" "$(cat "$(dlog a)")" "sy
 section_end
 
 # ==================================================================================================
+section "a project re-enrolled mid-session is not pushed in full"
+add_device e
+mk_machine e e "$URL" "$TMP/token-e"
+clone_for e
+out=$(bt e enroll "$(wp "$(repo_of e)")" 2>&1)
+contains "E enrolls its clone" "$out" "enrolled"
+await "E's daemon connects" 10000 log_has "$(dlog e)" "connected as e"
+turn_as e t9 "turn from e before the re-enroll" >/dev/null
+T9_E=$(tip_on e t9)
+await "the turn reaches the server" 10000 server_tip_is t9 "$T9_E"
+out=$(btr e unenroll 2>&1)
+contains "E unenrolls the repository" "$out" "unenrolled"
+kill_pid "$(bt e status 2>/dev/null | sed -n 's/^daemon pid \([0-9]*\).*/\1/p')"
+sleep 0.3
+eq "the server still holds the thread and E's log has one push" "1" "$(grep -c 'push t9 .* sent objects' "$(dlog e)")"
+out=$(bt e enroll "$(wp "$(repo_of e)")" 2>&1)
+contains "E enrolls again while the link is up" "$out" "enrolled"
+await "E's daemon connects again" 10000 log_has "$(dlog e)" "sync: connected as e"
+elog=$(dlog e)
+never "the re-enroll does not push the thread the server already holds" 2000 \
+  bash -c '[[ $(grep -c "push t9 .* sent objects" "$1") -ne 1 ]]' _ "$elog"
+eq "the server's tip is still E's turn" "$T9_E" "$(tip_on_server t9)"
+printf 'after re-enroll\n' >>"$(repo_of e)/a.txt"
+out=$(turn_as e t9 "turn from e after the re-enroll")
+contains "E records a second turn" "$out" "t9@2"
+await "the second turn reaches the server" 10000 server_tip_is t9 "$(tip_on e t9)"
+section_end
+
 section "a burst of $BURST turns from $BURST threads in 3 s"
 for i in $(seq -w 1 "$BURST"); do printf 'burst %s\n' "$i" >"$(repo_of a)/burst-$i.txt"; done
 began=$(now_us)

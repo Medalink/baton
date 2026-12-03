@@ -316,22 +316,43 @@ where
                 }
                 let mut chunks = heads.chunks(HEADS_PER_MESSAGE).map(<[Head]>::to_vec);
                 let first = chunks.next().unwrap_or_default();
+                let more = chunks.len();
                 let welcome = Control::Welcome {
                     proto: PROTO,
                     machine: self.identity.machine.clone(),
                     limits: Limits::default(),
                     heads: first,
-                    more: chunks.len(),
+                    more,
+                    tags_heads: true,
                 };
                 let mut frames = vec![encode_control(&welcome)];
-                frames.extend(chunks.map(|heads| encode_control(&Control::Heads { heads })));
+                frames.extend(chunks.map(|heads| {
+                    encode_control(&Control::Heads {
+                        heads,
+                        project: None,
+                    })
+                }));
                 self.send_frames(frames).await?;
             }
             Control::Subscribe { project } => {
                 let heads = self.subscribe(&project).await?;
-                let frames = heads
+                let mut chunks: Vec<Vec<Head>> = heads
                     .chunks(HEADS_PER_MESSAGE)
-                    .map(|c| encode_control(&Control::Heads { heads: c.to_vec() }))
+                    .map(<[Head]>::to_vec)
+                    .collect();
+                if chunks.is_empty() {
+                    chunks.push(Vec::new());
+                }
+                let last = chunks.len() - 1;
+                let frames = chunks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        encode_control(&Control::Heads {
+                            heads: c,
+                            project: (i == last).then(|| project.clone()),
+                        })
+                    })
                     .collect();
                 self.send_frames(frames).await?;
             }

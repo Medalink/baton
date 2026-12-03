@@ -369,7 +369,10 @@ def case_flood(c):
         p = f"wire/sub-{i}"
         ws.send(control({"t": "subscribe", "project": p}))
         ws.send(control({"t": "want", "xfer": i + 1, "project": p, "ids": []}))
-        return ws.control(timeout=10)
+        reply = ws.control(timeout=10)
+        while reply.get("t") == "heads":
+            reply = ws.control(timeout=10)
+        return reply
 
     def advance(ws, i):
         ws.send(control({"t": "advance", "xfer": 2 * i + 1, "project": f"wire/adv-{i}", "thread": "t",

@@ -74,6 +74,8 @@ struct Session<'a> {
     /// What the server holds, from `welcome`, `heads`, `advanced` and `moved`.
     heads: HashMap<Key, (TurnId, MachineId)>,
     heads_due: usize,
+    awaiting: BTreeSet<ProjectKey>,
+    tags_heads: bool,
     flights: HashMap<u32, Flight>,
     busy: HashMap<Key, u32>,
     again: BTreeSet<Key>,
@@ -142,6 +144,8 @@ pub async fn run(
         me: machine.clone(),
         heads: HashMap::new(),
         heads_due: 0,
+        awaiting: BTreeSet::new(),
+        tags_heads: false,
         flights: HashMap::new(),
         busy: HashMap::new(),
         again: BTreeSet::new(),
@@ -246,10 +250,12 @@ impl Session<'_> {
                 machine,
                 heads,
                 more,
+                tags_heads,
                 ..
             })) => {
                 self.me = machine;
                 self.heads_due = more;
+                self.tags_heads = tags_heads;
                 self.on_heads(heads);
                 for project in self.projects.keys().cloned().collect::<Vec<_>>() {
                     self.unsynced.insert(project);
@@ -288,8 +294,13 @@ impl Session<'_> {
                     Some(Cmd::Project(key, writer)) => {
                         if self.projects.insert(key.clone(), writer).is_none() {
                             self.send(&Control::Subscribe { project: key.clone() }).await?;
+                            if self.tags_heads {
+                                self.awaiting.insert(key.clone());
+                            }
                         }
-                        self.unsynced.insert(key);
+                        if !self.tags_heads {
+                            self.unsynced.insert(key);
+                        }
                     }
                     Some(Cmd::Dirty(project, thread)) => {
                         self.push(&(project, thread)).await?;
@@ -300,8 +311,13 @@ impl Session<'_> {
                                     if self.projects.insert(key.clone(), writer).is_none() {
                                         self.send(&Control::Subscribe { project: key.clone() })
                                             .await?;
+                                        if self.tags_heads {
+                                            self.awaiting.insert(key.clone());
+                                        }
                                     }
-                                    self.unsynced.insert(key);
+                                    if !self.tags_heads {
+                                        self.unsynced.insert(key);
+                                    }
                                 }
                             }
                         }
@@ -345,8 +361,14 @@ impl Session<'_> {
 
     async fn on_control(&mut self, control: Control) -> Result<()> {
         match control {
-            Control::Heads { heads } => {
-                self.heads_due = self.heads_due.saturating_sub(1);
+            Control::Heads { heads, project } => {
+                if project.is_none() {
+                    self.heads_due = self.heads_due.saturating_sub(1);
+                } else if let Some(project) = project
+                    && self.awaiting.remove(&project)
+                {
+                    self.unsynced.insert(project);
+                }
                 self.on_heads(heads);
                 Ok(())
             }
