@@ -309,6 +309,25 @@ timeout = "2s"
 
 Any failure of a classifier, notifier or lens logs a line and leaves the turn recorded (`no verdict for <turn>: <why>`). A secret the redaction policy knows is redacted from a command's verdict before it is stored.
 
+### Sandboxed plug-ins
+
+Any slot that takes a `command` may take `sandbox = "pocket"` and a JavaScript `script` instead. baton compiles the slot into a `CommandSpec` that runs `pocket-box plugin`, so the call goes through the same runner, timeout and process-tree kill as every other plug-in. The script reads the slot's JSON input as `globalThis.turn` (also at `/input/turn.json`) and ends with a JSON object expression, has no host filesystem, cannot start a process, and has no network unless `allow_urls` names it. `pocket-box` is a separate program and baton does not depend on it; it is looked up on `PATH` unless `pocket_bin` names it.
+
+```toml
+[classify]
+sandbox = "pocket"
+script = "/path/to/classify.js"          # absolute; required; excludes `command`
+allow_urls = ["https://api.example.com/v1/"]   # https:// prefixes; none means no network
+header_env = ["https://api.example.com/v1/=Authorization:EXAMPLE_API_KEY"]
+timeout = "10s"                          # pocket-box clamps --timeout-ms to 100ms..110s
+# pocket_bin = "/path/to/pocket-box"     # default "pocket-box"
+# ca_cert = "/path/to/ca.pem"            # absolute; extra trust anchor
+# allow_classical_tls = false            # default: refuse non-post-quantum TLS
+# max_fuel = 20000000000                 # positive per-tick instruction cap
+```
+
+`header_env` is `<url-prefix>=<header-name>:<ENV_VAR>`. A request to a URL under the prefix gets the header, with the value read from the environment variable of the process that runs the plug-in, so the script never sees the credential. Each prefix must match an `allow_urls` entry at a path boundary. The config loader refuses `sandbox` with `command`, `sandbox` without `script`, the sandbox keys without `sandbox = "pocket"`, a non-`https://` allow entry, a `header_env` entry that does not fit the form or sits outside every allow entry, `max_fuel = 0`, and a relative `script` or `ca_cert`. A refusal costs the turn its verdict like any plug-in config error. The same keys work on `[decide]`, `[[notify]]`, `[lens]` and `[agents.<name>]`, where `globalThis.turn` carries that slot's stdin JSON and the script must still end with a JSON object. `contrib/examples/classify-pocket.js` is a classifier.
+
 ### Default rules
 
 With no `[classify] command`, the built-in classifier runs these generic rules. The class of the verdict is the most urgent among the findings (`react`, `check`, `log`, `quiet`); a turn that matches nothing is `quiet`.

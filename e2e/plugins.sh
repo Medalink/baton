@@ -775,6 +775,59 @@ contains "the command help names --thread" "$help" "--thread"
 contains "the command help names BATON_THREAD" "$help" "BATON_THREAD"
 section_end
 
+section "a sandboxed plug-in runs through pocket_bin"
+cat >"$TMP/stubs/pocket_stub.rs" <<'EOF'
+use std::io::{Read, Write};
+
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::fs::write(exe.with_extension("argv"), args.join("\n")).unwrap();
+    let mut turn = Vec::new();
+    std::io::stdin().read_to_end(&mut turn).unwrap();
+    std::fs::write(exe.with_extension("turn"), turn).unwrap();
+    let verdict = r#"{"schema":"baton.verdict.v1","class":"check","findings":[{"kind":"pocket_stub","score":0.5,"evidence":[],"note":"from the stub"}]}"#;
+    std::io::stdout().write_all(verdict.as_bytes()).unwrap();
+}
+EOF
+POCKET_BIN="$(wp "$TMP")/stubs/pocket-box$exe"
+rustc -O -o "$POCKET_BIN" "$(wp "$TMP")/stubs/pocket_stub.rs" 2>/dev/null || { echo "rustc failed to build the pocket stub" >&2; exit 2; }
+ARGV="$TMP/stubs/pocket-box.argv"
+argof() { sed -n "$(($(grep -nxF -- "$1" "$ARGV" | head -1 | cut -d: -f1) + 1))p" "$ARGV"; }
+POCKET_SCRIPT="$CONTRIB/examples/classify-pocket.js"
+ALLOW="https://api.example.com/v1/"
+HDR="https://api.example.com/v1/=Authorization:EXAMPLE_API_KEY"
+config "[classify]" "mode = \"shadow\"" "sandbox = \"pocket\"" "script = $(q "$POCKET_SCRIPT")" \
+  "pocket_bin = $(q "$POCKET_BIN")" "allow_urls = [$(q "$ALLOW")]" "header_env = [$(q "$HDR")]" "timeout = \"5s\""
+printf 'pocket\n' >>"$REPO/a.txt"
+turn t-pocket "sandboxed classifier" >/dev/null
+if wait_verdict t-pocket; then ok "a sandboxed classifier produced a stored verdict"; else bad "no verdict from the sandboxed classifier"; fi
+contains "the verdict is the stub's" "$(vd t-pocket@1 --json)" "pocket_stub"
+eq "the subcommand is plugin" "plugin" "$(sed -n 1p "$ARGV")"
+eq "the script is passed" "$POCKET_SCRIPT" "$(argof --script)"
+eq "the allowed URL is passed" "$ALLOW" "$(argof --allow-url)"
+eq "the header mapping is passed" "$HDR" "$(argof --header-env)"
+eq "the timeout is passed in milliseconds" "5000" "$(argof --timeout-ms)"
+eq "the turn document reaches stdin" "baton.turn.v1" "$(jget "$TMP/stubs/pocket-box.turn" 'd["schema"]')"
+
+for bad_cfg in \
+  "command = $(stubcmd verdict check "$SEEN/x.json")" \
+  "allow_urls = [$(q "$ALLOW")]"$'\n'"header_env = [$(q "https://api.example.com/v1/=Authorization")]" \
+  "allow_urls = [$(q "$ALLOW")]"$'\n'"header_env = [$(q "https://other.example.com/=Authorization:KEY")]" \
+  "allow_urls = [$(q "http://api.example.com/")]"; do
+  config "[classify]" "sandbox = \"pocket\"" "script = $(q "$POCKET_SCRIPT")" "pocket_bin = $(q "$POCKET_BIN")" "$bad_cfg"
+  printf 'bad pocket\n' >>"$REPO/a.txt"
+  turn t-pocket-bad "a config the loader refuses" >/dev/null
+  sleep 0.7
+  eq "refused: ${bad_cfg//$'\n'/ }" "" "$(verdict_ref "$(tip t-pocket-bad)")"
+done
+config "[classify]" "script = $(q "$POCKET_SCRIPT")"
+printf 'no sandbox\n' >>"$REPO/a.txt"
+turn t-pocket-nosb "script without a sandbox" >/dev/null
+sleep 0.7
+eq "a script without sandbox = \"pocket\" is refused" "" "$(verdict_ref "$(tip t-pocket-nosb)")"
+section_end
+
 section "the side repo"
 check "git fsck --strict passes with verdict commits in it" sgit fsck --strict --no-dangling
 refs=$(sgit for-each-ref --format='%(refname)' refs/baton-verdict/ | wc -l | tr -d ' ')
