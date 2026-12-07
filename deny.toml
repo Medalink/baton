@@ -1,0 +1,45 @@
+# License, duplicate-version, source and advisory policy from Whisper's deny.toml (Medalink/whisper), read by the flow's
+# deny and advisories gates.
+[graph]
+all-features = true
+
+[advisories]
+# Name each accepted advisory with its reason: { id = "RUSTSEC-YYYY-NNNN", reason = "..." }.
+ignore = [
+  { id = "RUSTSEC-2026-0649", reason = "serde_json 1.0.157 published 2026-12-07; waits for 7-day cooldown (2026-12-14)" },
+  { id = "RUSTSEC-2026-0650", reason = "serde_json 1.0.157 published 2026-12-07; waits for 7-day cooldown (2026-12-14)" },
+]
+
+[licenses]
+private = { ignore = true } # our own crates carry LicenseRef-Proprietary and are never published
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "CC0-1.0",
+  "BSL-1.0",
+  "MPL-2.0",
+  "CDLA-Permissive-2.0", # webpki-roots trust store
+]
+
+[bans]
+# A second version of a crate costs a second compile. A new duplicate fails the gate: unify it, or add its name below
+# with the reason. Remove a name once it stops matching (cargo deny then reports it as an unmatched skip).
+multiple-versions = "deny"
+skip = [
+  { crate = "getrandom@0.2.17", reason = "ring 0.17 pins getrandom 0.2" },
+  { crate = "hashbrown@0.14.5", reason = "dashmap 6 pins hashbrown 0.14" },
+  { crate = "hashbrown@0.16.1", reason = "clru pins hashbrown 0.16" },
+  { crate = "syn@2.0.119", reason = "gix-macros still builds on syn 2" },
+  { crate = "windows-sys@0.52.0", reason = "ring 0.17 pins windows-sys 0.52" },
+  { crate = "winnow@0.7.15", reason = "toml 0.9 pins winnow 0.7" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

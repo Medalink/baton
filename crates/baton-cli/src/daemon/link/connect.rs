@@ -7,7 +7,8 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::ring};
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -31,7 +32,7 @@ fn tls_config(ca_file: Option<&Path>) -> Result<Arc<ClientConfig>> {
             std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?,
         );
         let mut added = 0;
-        for cert in rustls_pemfile::certs(&mut reader) {
+        for cert in CertificateDer::pem_reader_iter(&mut reader) {
             let cert = cert.with_context(|| format!("reading {}", path.display()))?;
             roots
                 .add(cert)
