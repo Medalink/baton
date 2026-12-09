@@ -132,6 +132,12 @@ enum Command {
         /// Where to create it. Default: next to this repository, named after it and the thread.
         #[arg(long)]
         into: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "COMMIT",
+            help = "The commit to build on when the thread's base is not in this repository"
+        )]
+        base: Option<String>,
     },
     /// Print each new turn of a thread as it arrives. With --into, apply it to that worktree too.
     Follow {
@@ -291,7 +297,9 @@ fn main() {
             }
         }),
         Command::Status => commands::status(),
-        Command::Pull { thread, into } => pull::pull(&thread, into.as_deref()),
+        Command::Pull { thread, into, base } => {
+            pull::pull(&thread, into.as_deref(), base.as_deref())
+        }
         Command::Follow { thread, into } => pull::follow(&thread, into.as_deref()),
         Command::Report {
             since,

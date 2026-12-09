@@ -1,15 +1,11 @@
 //! `baton pull` and `baton follow`: bringing a thread another machine recorded into a worktree here.
-//!
-//! `pull` is the one place baton writes to the user's repository: `git worktree add --detach` registers
-//! a worktree under `.git/worktrees`. Everything inside the new directory is written by `apply_tree`,
-//! which never overwrites a file that differs from what it put there.
 
 use crate::commands::{describe, open_here};
 use anyhow::{Context, Result, anyhow, bail};
 use baton_core::{
-    Applied, Dirs, Guard, SideRepo, ThreadId, TurnId, TurnRecord, apply_tree, simplified,
+    Applied, Dirs, Guard, SideRepo, ThreadId, TreeId, TurnId, TurnRecord, apply_tree, simplified,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -62,28 +58,75 @@ fn pulled_key(dir: &Path) -> Result<String> {
     })
 }
 
-fn pulled_list(dirs: &Dirs) -> Vec<String> {
-    std::fs::read(dirs.pulled_file())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum PulledFile {
+    TreeByDir(BTreeMap<String, Option<String>>),
+    DirsOnly(Vec<String>),
 }
 
-fn remember_pulled(dirs: &Dirs, dir: &Path) -> Result<()> {
-    let key = pulled_key(dir)?;
-    let mut list = pulled_list(dirs);
-    if !list.contains(&key) {
-        list.push(key);
+enum Held {
+    NotPulled,
+    Unknown,
+    Tree(TreeId),
+}
+
+struct Pulled(BTreeMap<String, Option<TreeId>>);
+
+impl Pulled {
+    fn load(dirs: &Dirs) -> Self {
+        let file = std::fs::read(dirs.pulled_file())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        Self(match file {
+            Some(PulledFile::TreeByDir(map)) => map
+                .into_iter()
+                .map(|(dir, tree)| (dir, tree.and_then(|t| TreeId::parse(&t).ok())))
+                .collect(),
+            Some(PulledFile::DirsOnly(list)) => list.into_iter().map(|dir| (dir, None)).collect(),
+            None => BTreeMap::new(),
+        })
     }
-    let file = dirs.pulled_file();
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+
+    fn held(&self, dir: &Path) -> Held {
+        let Ok(key) = pulled_key(dir) else {
+            return Held::NotPulled;
+        };
+        match self.0.get(&key) {
+            None => Held::NotPulled,
+            Some(None) => Held::Unknown,
+            Some(Some(tree)) => Held::Tree(*tree),
+        }
     }
-    let temp = file.with_extension("json.tmp");
-    std::fs::write(&temp, serde_json::to_vec(&list)?)
-        .with_context(|| format!("writing {}", temp.display()))?;
-    std::fs::rename(&temp, &file).with_context(|| format!("replacing {}", file.display()))
+
+    fn save(dirs: &Dirs, dir: &Path, tree: Option<TreeId>) -> Result<()> {
+        let key = pulled_key(dir)?;
+        let file = dirs.pulled_file();
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let lock_path = file.with_extension("json.lock");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("opening {}", lock_path.display()))?;
+        lock.lock()
+            .with_context(|| format!("locking {}", lock_path.display()))?;
+        let mut pulled = Self::load(dirs);
+        pulled.0.insert(key, tree);
+        let map: BTreeMap<&String, Option<String>> = pulled
+            .0
+            .iter()
+            .map(|(dir, tree)| (dir, tree.map(|t| t.to_string())))
+            .collect();
+        let temp = file.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::write(&temp, serde_json::to_vec(&map)?)
+            .with_context(|| format!("writing {}", temp.display()))?;
+        std::fs::rename(&temp, &file).with_context(|| format!("replacing {}", file.display()))
+    }
 }
 
 fn thread_tip(side: &SideRepo, thread: &ThreadId) -> Result<TurnRecord> {
@@ -96,26 +139,83 @@ fn thread_tip(side: &SideRepo, thread: &ThreadId) -> Result<TurnRecord> {
     side.read_turn(tip).map_err(|e| anyhow!("{e}"))
 }
 
-pub fn pull(thread: &str, into: Option<&Path>) -> Result<()> {
+fn commit_of(root: &Path, rev: &str) -> Option<String> {
+    let out = git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .ok()?;
+    Some(String::from_utf8_lossy(&out).trim().to_owned())
+}
+
+fn rev_parse_path(root: &Path, what: &str) -> Result<PathBuf> {
+    let out = git(root, &["rev-parse", "--path-format=absolute", what])?;
+    let path = PathBuf::from(String::from_utf8_lossy(&out).trim());
+    std::fs::canonicalize(&path).with_context(|| format!("resolving {}", path.display()))
+}
+
+fn ensure_linked_worktree_of(root: &Path, dir: &Path) -> Result<()> {
+    let linked_top_common = || -> Result<Option<PathBuf>> {
+        let resolved = std::fs::canonicalize(dir)?;
+        let common = rev_parse_path(dir, "--git-common-dir")?;
+        let is_linked_top = rev_parse_path(dir, "--show-toplevel")? == resolved
+            && rev_parse_path(dir, "--git-dir")? != common;
+        Ok(is_linked_top.then_some(common))
+    };
+    let Ok(Some(common)) = linked_top_common() else {
+        bail!(
+            "{} is no longer the worktree `baton pull` made; pull into a new directory",
+            dir.display()
+        );
+    };
+    if common != rev_parse_path(root, "--git-common-dir")? {
+        bail!(
+            "{} is a worktree of another repository; run baton from that one",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn move_detached_head_and_index(root: &Path, dir: &Path, base: &str) -> Result<()> {
+    ensure_linked_worktree_of(root, dir)?;
+    if let Ok(branch) = git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+        bail!(
+            "{} has branch {} checked out; `baton pull` moves only a detached HEAD",
+            dir.display(),
+            String::from_utf8_lossy(&branch).trim()
+        );
+    }
+    git(dir, &["reset", "--quiet", "--mixed", base])?;
+    Ok(())
+}
+
+pub fn pull(thread: &str, into: Option<&Path>, fallback: Option<&str>) -> Result<()> {
     let here = open_here()?;
     let thread = ThreadId::parse(thread).map_err(|e| anyhow!("{e}"))?;
     let dirs = Dirs::resolve().map_err(|e| anyhow!("{e}"))?;
     let tip = thread_tip(&here.side, &thread)?;
     let draft = &tip.turn.draft;
-    let base = draft.base.as_ref().ok_or_else(|| {
+    let wanted = draft.base.as_ref().ok_or_else(|| {
         anyhow!("{thread} began in a repository with no commit, so there is nothing to base a worktree on")
     })?;
-    let has_base = git(
-        &here.root,
-        &["cat-file", "-e", &format!("{base}^{{commit}}")],
-    )
-    .is_ok();
-    if !has_base {
-        bail!(
-            "the base commit {} of {thread} is not in this repository; run `git fetch` and try again",
-            base
-        );
-    }
+    let (base, stand_in) = match (commit_of(&here.root, &wanted.to_string()), fallback) {
+        (Some(base), _) => (base, false),
+        (None, Some(rev)) => {
+            let base = commit_of(&here.root, rev)
+                .ok_or_else(|| anyhow!("--base {rev} is not a commit in this repository"))?;
+            (base, true)
+        }
+        (None, None) => bail!(
+            "the base commit {wanted} of {thread} is not in this repository; run `git fetch` and try \
+             again, or pass `--base <commit>` to build on a commit this repository has"
+        ),
+    };
 
     let dir: PathBuf = match into {
         Some(dir) => std::path::absolute(dir).context("resolving the target directory")?,
@@ -131,41 +231,64 @@ pub fn pull(thread: &str, into: Option<&Path>) -> Result<()> {
                 .join(format!("{name}-{short}"))
         }
     };
-    let dir_arg = dir.to_string_lossy().into_owned();
-    git(
-        &here.root,
-        &["worktree", "add", "--detach", &dir_arg, &base.to_string()],
-    )?;
-    remember_pulled(&dirs, &dir)?;
-
-    let listed = git(&dir, &["ls-files", "-z"])?;
-    let git_paths: Vec<String> = listed
-        .split(|b| *b == 0)
-        .filter(|p| !p.is_empty())
-        .map(|p| String::from_utf8_lossy(p).into_owned())
-        .collect();
     let keep: HashSet<String> = draft
         .skipped
         .iter()
         .map(|p| p.as_str().to_owned())
         .collect();
-    let applied = apply_tree(
-        &here.side,
-        &dir,
-        tip.tree,
-        &Guard::Fresh {
-            git_paths: &git_paths,
-            keep: &keep,
-        },
-    )
+    let applied = match Pulled::load(&dirs).held(&dir) {
+        Held::Tree(from) => {
+            move_detached_head_and_index(&here.root, &dir, &base)?;
+            Pulled::save(&dirs, &dir, None)?;
+            apply_tree(
+                &here.side,
+                &dir,
+                tip.tree,
+                &Guard::Holds { from, keep: &keep },
+            )
+        }
+        Held::Unknown => bail!(
+            "{} was pulled before baton recorded what it holds, or its last pull did not finish; \
+             pull into a new directory",
+            dir.display()
+        ),
+        Held::NotPulled => {
+            let dir_arg = dir.to_string_lossy().into_owned();
+            git(
+                &here.root,
+                &["worktree", "add", "--detach", &dir_arg, &base],
+            )?;
+            Pulled::save(&dirs, &dir, None)?;
+            let listed = git(&dir, &["ls-files", "-z"])?;
+            let git_paths: Vec<String> = listed
+                .split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect();
+            apply_tree(
+                &here.side,
+                &dir,
+                tip.tree,
+                &Guard::Fresh {
+                    git_paths: &git_paths,
+                    keep: &keep,
+                },
+            )
+        }
+    }
     .map_err(|e| anyhow!("{e}"))?;
+    Pulled::save(&dirs, &dir, Some(tip.tree))?;
     println!(
         "pulled {thread}@{} ({}) into {}",
         tip.turn.seq,
         tip.id.short(),
         dir.display()
     );
-    println!("  based on {}", base);
+    if stand_in {
+        println!("  based on {base}, since {wanted} is not in this repository");
+    } else {
+        println!("  based on {base}");
+    }
     report(&applied);
     if !applied.refused.is_empty() {
         bail!("{} files were kept as they were", applied.refused.len());
@@ -193,17 +316,24 @@ fn turns_since(
 pub fn follow(thread: &str, into: Option<&Path>) -> Result<()> {
     let here = open_here()?;
     let thread = ThreadId::parse(thread).map_err(|e| anyhow!("{e}"))?;
-    if let Some(dir) = into {
-        let dirs = Dirs::resolve().map_err(|e| anyhow!("{e}"))?;
-        let made_by_pull = pulled_key(dir).is_ok_and(|key| pulled_list(&dirs).contains(&key));
-        if !made_by_pull {
-            bail!(
-                "{} is not a worktree `baton pull` made on this machine; `baton pull {thread} --into {}` makes one",
-                dir.display(),
-                dir.display()
-            );
+    let dirs = Dirs::resolve().map_err(|e| anyhow!("{e}"))?;
+    let mut held = match into.map(|dir| (dir, Pulled::load(&dirs).held(dir))) {
+        None => None,
+        Some((dir, Held::NotPulled)) => bail!(
+            "{} is not a worktree `baton pull` made on this machine; `baton pull {thread} --into {}` makes one",
+            dir.display(),
+            dir.display()
+        ),
+        Some((dir, Held::Unknown)) => bail!(
+            "{} was pulled before baton recorded what it holds, or its last pull did not finish; \
+             `baton pull {thread} --into` a new directory",
+            dir.display()
+        ),
+        Some((dir, Held::Tree(tree))) => {
+            ensure_linked_worktree_of(&here.root, dir)?;
+            Some(tree)
         }
-    }
+    };
     let mut last = here.side.tip(&thread).map_err(|e| anyhow!("{e}"))?;
     if into.is_some() && last.is_none() {
         bail!("this machine has no turns of {thread} yet; `baton pull {thread}` first");
@@ -225,10 +355,6 @@ pub fn follow(thread: &str, into: Option<&Path>) -> Result<()> {
         if !descends {
             println!("the history of {thread} was replaced");
         }
-        let mut held = match last {
-            Some(id) => Some(here.side.read_turn(id).map_err(|e| anyhow!("{e}"))?.tree),
-            None => None,
-        };
         // A replaced history is applied as one step from what the directory holds.
         let steps: &[TurnRecord] = if descends {
             &chain
@@ -253,6 +379,7 @@ pub fn follow(thread: &str, into: Option<&Path>) -> Result<()> {
                 )
                 .map_err(|e| anyhow!("{e}"))?;
                 report(&applied);
+                Pulled::save(&dirs, dir, Some(turn.tree))?;
             }
             held = Some(turn.tree);
         }

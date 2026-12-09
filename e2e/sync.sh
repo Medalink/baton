@@ -697,6 +697,56 @@ eq "an unrelated local file is left alone" "untouched here" "$(cat "$TMP/pulled/
 kill_pid "$FOLLOW"
 section_end
 
+section "baton pull into a worktree pull made, and on a commit this machine lacks"
+mkdir -p "$TMP/pulled/target"
+printf 'warm\n' >"$TMP/pulled/target/build.out"
+printf 'fifth from a\n' >>"$(repo_of a)/a.txt"
+turn_as a t1 "fifth turn from a" >/dev/null
+T5_A=$(tip_on a t1)
+await "the fifth turn reaches B" 10000 everywhere t1 "$T5_A" b
+out=$(btr b pull t1 --into "$PULLED")
+contains "pull into a worktree pull made reuses it" "$out" "pulled t1@5"
+contains "and writes only the file that changed" "$out" "wrote 1 files"
+check "the changed file arrives" file_has "$TMP/pulled/a.txt" "fifth from a"
+eq "build output in it is left alone" "warm" "$(cat "$TMP/pulled/target/build.out")"
+eq "an edit made there is kept" "edited here" "$(cat "$TMP/pulled/b.txt")"
+eq "its HEAD stays at the thread's base" "$BASE_SHA" "$(git -C "$TMP/pulled" rev-parse HEAD)"
+
+printf 'unpushed\n' >"$(repo_of a)/unpushed.txt"
+git -C "$(repo_of a)" add unpushed.txt
+git -C "$(repo_of a)" commit -q -m "a commit only A has"
+A_LOCAL=$(git -C "$(repo_of a)" rev-parse HEAD)
+printf 'mid-turn\n' >>"$(repo_of a)/unpushed.txt"
+turn_as a tu1 "a turn on an unpushed commit" >/dev/null
+TU1_A=$(tip_on a tu1)
+await "the turn on an unpushed commit reaches B" 10000 everywhere tu1 "$TU1_A" b
+out=$(btr b pull tu1 --into "$TMPW/lacking")
+contains "a missing base names --base" "$out" "--base <commit>"
+check "and nothing was created" test ! -e "$TMP/lacking"
+B_HEAD=$(git -C "$(repo_of b)" rev-parse HEAD)
+out=$(btr b pull tu1 --into "$TMPW/standin" --base HEAD)
+contains "--base builds on a commit this machine has" "$out" "based on $B_HEAD, since $A_LOCAL is not in this repository"
+contains "a file with a secret cut out is kept out, as for every pull" "$out" "kept app.cfg: the stored copy has a secret cut out of it"
+check "the unpushed commit's file arrives with the mid-turn edit" file_has "$TMP/standin/unpushed.txt" "mid-turn"
+check "and the files A changed since its base" file_has "$TMP/standin/a.txt" "fifth from a"
+eq "the worktree is detached at the stand-in" "$B_HEAD" "$(git -C "$TMP/standin" rev-parse HEAD)"
+eq "and its index matches that commit" "" "$(git -C "$TMP/standin" diff --cached --name-only)"
+out=$(btr b pull tu1 --into "$PULLED" --base HEAD)
+contains "a reused worktree takes another thread" "$out" "pulled tu1@1"
+check "with that thread's files" file_has "$TMP/pulled/unpushed.txt" "mid-turn"
+eq "and keeps its build output" "warm" "$(cat "$TMP/pulled/target/build.out")"
+git -C "$TMP/standin" switch -q -c on-a-branch
+out=$(btr b pull tu1 --into "$TMPW/standin" --base HEAD)
+contains "a reused worktree on a branch is refused" "$out" "moves only a detached HEAD"
+eq "and the branch did not move" "$B_HEAD" "$(git -C "$TMP/standin" rev-parse on-a-branch)"
+git -C "$(repo_of b)" worktree remove --force "$TMPW/standin"
+mkdir -p "$TMP/standin"
+printf 'mine\n' >"$TMP/standin/mine.txt"
+out=$(btr b pull tu1 --into "$TMPW/standin" --base HEAD)
+contains "a pulled directory that was removed and made again is refused" "$out" "is no longer the worktree \`baton pull\` made"
+eq "and nothing is written into it" "mine.txt" "$(ls -A "$TMP/standin")"
+section_end
+
 # ==================================================================================================
 section "killing the server mid-push"
 behind=0
