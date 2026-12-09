@@ -92,9 +92,27 @@ impl std::fmt::Display for SkippedPath {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnKind {
+    Turn,
+    Snapshot,
+    NewerThanThisBaton,
+}
+
+impl TurnKind {
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Turn => "turn",
+            Self::Snapshot => "snapshot",
+            Self::NewerThanThisBaton => "commit of a kind this baton does not know",
+        }
+    }
+}
+
 /// Everything about a turn except the position in its thread, which the side repo assigns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnDraft {
+    pub kind: TurnKind,
     pub thread: ThreadId,
     pub agent: AgentName,
     pub model: Option<ModelName>,
@@ -171,6 +189,11 @@ impl Turn {
         for path in &d.skipped {
             line("Skipped", &escape_path(path.as_str()));
         }
+        match d.kind {
+            TurnKind::Turn => {}
+            TurnKind::Snapshot => line("Kind", &"snapshot"),
+            TurnKind::NewerThanThisBaton => line("Kind", &"unknown"),
+        }
         out
     }
 
@@ -191,6 +214,7 @@ impl Turn {
         let mut model = None;
         let mut machine = None;
         let mut base = None;
+        let mut kind = None;
         let mut checks = Vec::new();
         let mut skipped = Vec::new();
 
@@ -225,6 +249,14 @@ impl Turn {
                 "Baton-Base" => once(&mut base, "Base", GitSha::parse(value)?)?,
                 "Baton-Check" => checks.push(Check::parse(value)?),
                 "Baton-Skipped" => skipped.push(SkippedPath::parse(&unescape_path(value)?)?),
+                "Baton-Kind" => once(
+                    &mut kind,
+                    "Kind",
+                    match value {
+                        "snapshot" => TurnKind::Snapshot,
+                        _ => TurnKind::NewerThanThisBaton,
+                    },
+                )?,
                 _ => {}
             }
         }
@@ -233,6 +265,7 @@ impl Turn {
         Ok(Self {
             seq: seq.ok_or_else(|| missing("Turn"))?,
             draft: TurnDraft {
+                kind: kind.unwrap_or(TurnKind::Turn),
                 thread: thread.ok_or_else(|| missing("Thread"))?,
                 agent: agent.ok_or_else(|| missing("Agent"))?,
                 model,

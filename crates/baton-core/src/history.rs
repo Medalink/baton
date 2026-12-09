@@ -7,6 +7,7 @@
 use crate::error::Result;
 use crate::id::{BlobId, FileKind, GitSha, RelPath, UnixMillis};
 use crate::store::{SideRepo, TurnRecord};
+use crate::turn::TurnKind;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
@@ -110,6 +111,9 @@ pub fn find_origins(
     let mut hits: Vec<Vec<TurnRecord>> = vec![Vec::new(); wanted.len()];
     let mut unchecked = 0;
     for thread in side.threads()? {
+        if side.tip_kind(&thread)? != Some(TurnKind::Turn) {
+            continue;
+        }
         let mut chain = side.turns(&thread, usize::MAX)?;
         chain.reverse();
         let Some(first) = chain.first() else { continue };

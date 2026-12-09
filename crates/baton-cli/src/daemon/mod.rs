@@ -14,8 +14,8 @@ mod writer;
 use crate::control::{Reply, RepoStatus, Request, WorktreeStatus};
 use anyhow::{Context, Result, anyhow};
 use baton_core::{
-    Dirs, MachineId, Plugins, ProjectKey, RepoConfig, TurnReq, UserConfig, find_root, project_key,
-    run_command_bytes, simplified,
+    Dirs, MachineId, Plugins, ProjectKey, RepoConfig, TurnKind, TurnReq, UserConfig, find_root,
+    project_key, run_command_bytes, simplified,
 };
 use link::Link;
 use log::Log;
@@ -406,6 +406,7 @@ impl Daemon {
         } = request;
         let job = TurnJob {
             args: TurnInput {
+                kind: TurnKind::Turn,
                 thread,
                 agent,
                 model,
@@ -469,22 +470,28 @@ impl Daemon {
             Request::UnenrollRepo { path } => {
                 run_blocking(move || this.unenroll_repo(Path::new(&path))).await
             }
-            Request::Turn(args) => this.turn(args).await,
+            Request::Turn(args) => match TurnInput::from_args(&args) {
+                Ok(input) => this.turn(input, args.cwd).await,
+                Err(e) => Err(anyhow!("{e}")),
+            },
+            Request::Snapshot(args) => match TurnInput::from_snapshot(&args) {
+                Ok(input) => this.turn(input, args.cwd).await,
+                Err(e) => Err(anyhow!("{e}")),
+            },
         };
         outcome.unwrap_or_else(|e| Reply::Failed {
             message: format!("{e:#}"),
         })
     }
 
-    async fn turn(self: &Arc<Self>, args: crate::control::TurnArgs) -> Result<Reply> {
-        let input = TurnInput::from_args(&args).map_err(|e| anyhow!("{e}"))?;
+    async fn turn(self: &Arc<Self>, input: TurnInput, cwd: String) -> Result<Reply> {
         let (reply, answer) = tokio::sync::oneshot::channel();
         let job = TurnJob {
             args: input,
             reply: Some(reply),
         };
         let this = Arc::clone(self);
-        let cwd = args.cwd.clone();
+        let shown = cwd.clone();
         // Delivery can enroll a worktree of an enrolled repository, which is a baseline.
         let delivered = run_blocking(move || Ok(this.deliver(Path::new(&cwd), job))).await?;
         match delivered {
@@ -492,17 +499,17 @@ impl Daemon {
             Err(Undelivered::Nested(repo)) => {
                 return Err(anyhow!(
                     "{} is inside the nested repo {}, which is not enrolled; run `baton enroll` there",
-                    args.cwd,
+                    shown,
                     repo.display()
                 ));
             }
             Err(Undelivered::Unenrolled) => {
                 return Err(anyhow!(
                     "{} is not inside an enrolled worktree; run `baton enroll` there",
-                    args.cwd
+                    shown
                 ));
             }
-            Err(Undelivered::Failed(why)) => return Err(anyhow!("{}: {why}", args.cwd)),
+            Err(Undelivered::Failed(why)) => return Err(anyhow!("{}: {why}", shown)),
         }
         let done = answer
             .await

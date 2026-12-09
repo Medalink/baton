@@ -46,6 +46,14 @@ enum Command {
         #[arg(long)]
         repo: bool,
     },
+    #[command(
+        about = "Record the worktree as it is now as a snapshot on thread NAME; not a turn, so plug-ins, blame and report skip it"
+    )]
+    Snapshot {
+        name: String,
+        #[arg(long, default_value = "snapshot")]
+        message: String,
+    },
     /// Record a turn now.
     Turn {
         #[arg(long)]
@@ -239,6 +247,7 @@ fn main() {
         Command::Enroll { path, repo: true } => commands::enroll_repo(path.as_deref()),
         Command::Unenroll { path, repo: false } => commands::unenroll(path.as_deref()),
         Command::Unenroll { path, repo: true } => commands::unenroll_repo(path.as_deref()),
+        Command::Snapshot { name, message } => commands::snapshot(name, message),
         Command::Turn {
             thread,
             message,

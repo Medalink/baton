@@ -12,7 +12,15 @@ pub enum Request {
     EnrollRepo { path: String },
     UnenrollRepo { path: String },
     Turn(TurnArgs),
+    Snapshot(SnapshotArgs),
     Status,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SnapshotArgs {
+    pub cwd: String,
+    pub name: String,
+    pub message: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

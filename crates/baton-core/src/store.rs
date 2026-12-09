@@ -8,7 +8,7 @@ use crate::error::{Error, IoContext, Result};
 use crate::id::{BlobId, FileKind, Oid, RelPath, ThreadId, TreeId, TurnId, TurnSeq, UnixMillis};
 use crate::names::MAX_TREE_DEPTH;
 use crate::schema::TurnVerdict;
-use crate::turn::{Turn, TurnDraft};
+use crate::turn::{Turn, TurnDraft, TurnKind};
 use crate::wire::ObjectKind;
 use gix::objs::{Exists as _, Find as _, Write as _};
 use gix::prelude::Header as _;
@@ -207,6 +207,13 @@ impl SideRepo {
         }))
     }
 
+    pub fn tip_kind(&self, thread: &ThreadId) -> Result<Option<TurnKind>> {
+        match self.tip(thread)? {
+            Some(tip) => Ok(Some(self.read_turn(tip)?.turn.draft.kind)),
+            None => Ok(None),
+        }
+    }
+
     /// Writes the turn commit on top of the thread's current tip and moves `refs/baton/<thread>` by
     /// compare-and-swap. If another writer moved the ref meanwhile, the turn is re-based once on the new tip.
     pub fn commit_turn(
@@ -231,7 +238,24 @@ impl SideRepo {
             let tip = self.tip(&draft.thread)?;
             let (seq, parent) = match tip {
                 None => (TurnSeq::first(), None),
-                Some(tip) => (self.read_turn(tip)?.turn.seq.next()?, Some(tip)),
+                Some(tip) => {
+                    let last = self.read_turn(tip)?.turn;
+                    if last.draft.kind != draft.kind {
+                        return Err(Error::Refused(format!(
+                            "thread {} holds {}s, so a {} cannot go on it; use another name",
+                            draft.thread,
+                            last.draft.kind.noun(),
+                            draft.kind.noun(),
+                        )));
+                    }
+                    if draft.kind == TurnKind::Snapshot && last.draft.machine != draft.machine {
+                        return Err(Error::Refused(format!(
+                            "snapshot thread {} belongs to {}; use a name unique to this machine",
+                            draft.thread, last.draft.machine,
+                        )));
+                    }
+                    (last.seq.next()?, Some(tip))
+                }
             };
             let turn = Turn {
                 seq,

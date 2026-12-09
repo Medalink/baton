@@ -1,7 +1,7 @@
 //! The commands a person runs. Most talk to the daemon, starting it first when its endpoint is absent.
 //! `log` and `rewind` read the side repo directly and work with the daemon stopped.
 
-use crate::control::{Reply, Request, TurnArgs};
+use crate::control::{Reply, Request, SnapshotArgs, TurnArgs};
 use crate::{endpoint, timefmt};
 use anyhow::{Context, Result, anyhow, bail};
 use baton_core::{
@@ -258,6 +258,31 @@ pub fn turn(options: TurnOptions) -> Result<()> {
             changed,
         } => {
             println!("{thread}@{seq} {} ({changed} paths changed)", &id[..8]);
+            Ok(())
+        }
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+pub fn snapshot(name: String, message: String) -> Result<()> {
+    ensure_daemon()?;
+    let cwd = absolute(None)?;
+    let request = Request::Snapshot(SnapshotArgs {
+        cwd: cwd.to_string_lossy().into_owned(),
+        name,
+        message,
+    });
+    match send(&request)? {
+        Reply::Turned {
+            thread,
+            seq,
+            id,
+            changed,
+        } => {
+            println!(
+                "snapshot {thread}@{seq} {} ({changed} paths changed)",
+                &id[..8]
+            );
             Ok(())
         }
         other => bail!("unexpected reply: {other:?}"),

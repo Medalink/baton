@@ -141,7 +141,10 @@ Baton-Machine: <machine id>
 Baton-Base: <the worktree's HEAD sha when the turn was taken>
 Baton-Check: <name>=<exit code>      zero or more
 Baton-Skipped: <path>                zero or more: files over the size limit, and untracked files with a secret-like name
+Baton-Kind: snapshot                 only on a snapshot (`baton snapshot`), a mid-turn recording that is not a turn
 ```
+
+A reader ignores a trailer it does not know, and treats a `Baton-Kind` value it does not know as a commit that is not a turn. Every commit of a thread has the same kind.
 
 A thread's first turn has no parent. Each later turn's parent is the thread's previous turn. Author and committer are `baton <baton@localhost>`.
 

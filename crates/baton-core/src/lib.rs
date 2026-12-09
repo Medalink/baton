@@ -65,7 +65,7 @@ pub use store::{
     BlobPayload, ChangeKind, FlatEntry, PackLoad, PackReport, Packer, PathChange, SideRepo,
     StageTimes, Stored, TipMove, TreeEdit, TurnRecord,
 };
-pub use turn::{Check, SkippedPath, Subject, Turn, TurnDraft};
+pub use turn::{Check, SkippedPath, Subject, Turn, TurnDraft, TurnKind};
 pub use turndoc::{DIFF_MAX_BYTES, TurnDocSource};
 pub use wire::{
     Assembler, CHUNK, Control, Frame, Head, IDS_PER_MESSAGE, INLINE_MAX, Limits, MAX_FRAME,

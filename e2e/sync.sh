@@ -747,6 +747,33 @@ contains "a pulled directory that was removed and made again is refused" "$out" 
 eq "and nothing is written into it" "mine.txt" "$(ls -A "$TMP/standin")"
 section_end
 
+section "a mid-turn snapshot travels to another machine without becoming a turn"
+T1_BEFORE=$(tip_on a t1)
+REPORT_BEFORE=$(btr a report --since 1d | grep -o '[0-9]* threads, [0-9]* turns')
+printf 'half done\n' >"$(repo_of a)/src/half.rs"
+out=$(btr a snapshot slot-a --message "check mid-turn")
+contains "snapshot records the worktree on its own thread" "$out" "snapshot slot-a@1"
+S1_A=$(tip_on a slot-a)
+await "the snapshot reaches B" 10000 everywhere slot-a "$S1_A" b
+contains "its commit is marked as a snapshot" "$(gitd "$(srv_repo)" log -1 --format=%B refs/baton/slot-a)" "Baton-Kind: snapshot"
+eq "the agent's thread did not move" "$T1_BEFORE" "$(tip_on a t1)"
+await "A's daemon logs it as a snapshot" 10000 log_has "$(dlog a)" "snapshot slot-a@1 ${S1_A:0:8}"
+contains "A's plug-ins classify its turns" "$(cat "$(dlog a)")" "verdict ${T5_A:0:8}"
+never "but not the snapshot" 1500 log_has "$(dlog a)" "verdict ${S1_A:0:8}"
+out=$(btr b pull slot-a --into "$PULLED" --base HEAD)
+contains "B pulls it into its warm worktree" "$out" "pulled slot-a@1"
+check "with the mid-turn file" file_has "$TMP/pulled/src/half.rs" "half done"
+eq "and its build output still there" "warm" "$(cat "$TMP/pulled/target/build.out")"
+printf 'more\n' >>"$(repo_of a)/src/half.rs"
+contains "the next snapshot of the same name follows it" "$(btr a snapshot slot-a)" "snapshot slot-a@2"
+contains "B cannot add to A's snapshot thread, which would never sync" "$(btr b snapshot slot-a)" "snapshot thread slot-a belongs to a; use a name unique to this machine"
+contains "a snapshot onto an agent's thread is refused" "$(btr a snapshot t1)" "thread t1 holds turns, so a snapshot cannot go on it"
+eq "and the agent's thread still did not move" "$T1_BEFORE" "$(tip_on a t1)"
+contains "a turn onto a snapshot thread is refused" "$(turn_as a slot-a "not a snapshot")" "thread slot-a holds snapshots, so a turn cannot go on it"
+eq "report counts no snapshot as a thread or a turn" "$REPORT_BEFORE" "$(btr a report --since 1d | grep -o '[0-9]* threads, [0-9]* turns')"
+rm -f "$(repo_of a)/src/half.rs"
+section_end
+
 # ==================================================================================================
 section "killing the server mid-push"
 behind=0

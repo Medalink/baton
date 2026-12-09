@@ -14,6 +14,7 @@ use crate::error::Result;
 use crate::id::{ProjectKey, UnixMillis};
 use crate::paths::{Dirs, fnv1a};
 use crate::store::{SideRepo, TurnRecord};
+use crate::turn::TurnKind;
 use cache::{Cache, Kind};
 use gix::ObjectId;
 use rules::{QUIET_SECS, ShipIndex};
@@ -186,6 +187,12 @@ fn chains(side: &SideRepo, cutoff: i64, salt: &[u8], skipped: &mut Skipped) -> R
         live: HashSet::new(),
     };
     for (thread, tip) in side.tips()? {
+        if side
+            .read_turn(tip)
+            .is_ok_and(|record| record.turn.draft.kind != TurnKind::Turn)
+        {
+            continue;
+        }
         walk.live.insert(tip_key(tip.oid(), salt));
         let mut records = Vec::new();
         let mut next = Some(tip);

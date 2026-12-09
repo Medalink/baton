@@ -4,10 +4,10 @@
 use super::log::Log;
 use super::plugins::{Runner, Work};
 use super::writer::Writer;
-use crate::control::TurnArgs;
+use crate::control::{SnapshotArgs, TurnArgs};
 use baton_core::{
     AgentName, Check, ChunkLimits, Dirs, DirtySet, Error, MachineId, ModelName, ProjectKey, Result,
-    Subject, ThreadId, TurnDraft, UnixMillis, Worktree,
+    Subject, ThreadId, TurnDraft, TurnKind, UnixMillis, Worktree,
 };
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::{BTreeMap, VecDeque};
@@ -39,6 +39,7 @@ pub struct TurnJob {
 /// A turn request after the adapter or the command line has parsed it. Free text is still raw: it is
 /// redacted with the worktree's policy before it becomes a typed value.
 pub struct TurnInput {
+    pub kind: TurnKind,
     pub thread: ThreadId,
     pub agent: AgentName,
     pub model: Option<String>,
@@ -47,8 +48,20 @@ pub struct TurnInput {
 }
 
 impl TurnInput {
+    pub fn from_snapshot(args: &SnapshotArgs) -> Result<Self> {
+        Ok(Self {
+            kind: TurnKind::Snapshot,
+            thread: ThreadId::parse(&args.name)?,
+            agent: AgentName::parse(SNAPSHOT_AGENT)?,
+            model: None,
+            message: args.message.clone(),
+            checks: Vec::new(),
+        })
+    }
+
     pub fn from_args(args: &TurnArgs) -> Result<Self> {
         Ok(Self {
+            kind: TurnKind::Turn,
             thread: ThreadId::parse(&args.thread)?,
             agent: AgentName::parse(&args.agent)?,
             model: args.model.clone(),
@@ -61,6 +74,8 @@ impl TurnInput {
         })
     }
 }
+
+const SNAPSHOT_AGENT: &str = "snapshot";
 
 pub struct Done {
     pub thread: String,
@@ -501,8 +516,9 @@ impl Task {
         self.save();
         let saved = began.elapsed() - done;
         self.log.line(&format!(
-            "{} turn {}@{} {} changed={changed} sync={:.1}ms commit={:.1}ms ref={:.1}ms total={:.1}ms save={:.1}ms",
+            "{} {} {}@{} {} changed={changed} sync={:.1}ms commit={:.1}ms ref={:.1}ms total={:.1}ms save={:.1}ms",
             self.label,
+            record.turn.draft.kind.noun(),
             record.turn.draft.thread,
             record.turn.seq,
             record.id.short(),
@@ -518,6 +534,9 @@ impl Task {
             id: record.id.to_string(),
             changed,
         };
+        if record.turn.draft.kind == TurnKind::Snapshot {
+            return Ok(done);
+        }
         // After the ref has moved and the state is saved: a plug-in can only come after the turn.
         self.plugins.submit(Work {
             root: self.wt.root().to_owned(),
@@ -572,6 +591,7 @@ impl Task {
             None => None,
         };
         Ok(TurnDraft {
+            kind: input.kind,
             thread: input.thread.clone(),
             agent: input.agent.clone(),
             model,
