@@ -54,7 +54,7 @@ baton admin [--data dir] reindex|threads
 `ThreadId`, `MachineId`, `ProjectKey`, `TurnId`, `TreeId`, `BlobId` are newtypes with private fields and a `parse` constructor. A value that exists is valid. Ref names are derived from them in one function, `turn_ref(thread) -> refs/baton/<thread>`, and the wire carries ids, never ref names, so a peer cannot name an arbitrary ref.
 
 - `ThreadId` is the agent's session id, matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$`.
-- `ProjectKey` comes from `.baton/config.toml` `project`, else the normalized URL of `origin`, else of the repo's only remote. Only remotes named in the repo's own config (`.git/config`, `config.worktree`) count, so the user's global git config cannot change a key. With no such remote, or several and none named `origin`, enrollment is refused.
+- `ProjectKey` comes from `.baton/config.toml` `project`, else the normalized URL of `origin`. Without `origin`, it is the key the remotes all normalize to, else the one remote on `github.com` (a checkout with a `github` remote and a second one for a mirror or a machine on the LAN). Only remotes named in the repo's own config (`.git/config`, `config.worktree`) count, so the user's global git config cannot change a key. With no such remote, or remotes naming different repositories with none named `origin` and not exactly one on `github.com`, enrollment is refused.
 - `MachineId` comes from user config, defaulting to the hostname. The server takes the authoritative value from auth.
 
 ## Where turns live
@@ -158,7 +158,7 @@ When a hook or `baton turn` comes from a worktree no enrolled worktree owns and 
 
 1. `repo_of(cwd)` gives the worktree and the common git dir. A bare repository with no worktree is never admitted.
 2. The user config is read again if its bytes differ from the ones last parsed. With an empty list the answer is no, and nothing else is read.
-3. The repository's project key is worked out (`.baton/config.toml` `project`, else `origin`, else the only remote). If the list names it, the repository is enrolled exactly as `baton enroll --repo` does, in memory: every worktree is recorded from its first turn, the `[watch] max_repo_worktrees` cap applies, and then the turn is recorded. The daemon logs `enrolled <dir> as <key>: it is in [enroll] projects`.
+3. The repository's project key is worked out (`.baton/config.toml` `project`, else `origin`, else the remotes' one key or their one `github.com` remote, see Identity). If the list names it, the repository is enrolled exactly as `baton enroll --repo` does, in memory: every worktree is recorded from its first turn, the `[watch] max_repo_worktrees` cap applies, and then the turn is recorded. The daemon logs `enrolled <dir> as <key>: it is in [enroll] projects`.
 
 A no is remembered per repository (by common git dir), so a busy repository the list does not name costs one `repo_of` and a few `stat` calls per turn, not a repository open and a key derivation. The memory ends when the user config changes, when the repository's `config` file or its `.baton/config.toml` changes (a `git remote set-url` or `rename` counts at the next turn), or after 30 seconds, which covers what is not watched (an included git config file, `config.worktree`). A repository with no resolvable key is remembered the same way, with its reason in the log.
 

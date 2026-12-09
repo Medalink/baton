@@ -308,6 +308,8 @@ fn real(path: &Path) -> Result<PathBuf> {
         .ctx(|| format!("resolving {}", path.display()))
 }
 
+const GITHUB_PREFIX: &str = "github.com/";
+
 /// `https://Host/Owner/Repo.git`, `git@host:Owner/Repo` and `ssh://git@host:22/Owner/Repo` all become `host/owner/repo`.
 fn normalize_remote(url: &str) -> String {
     let url = url.trim();
@@ -359,16 +361,28 @@ pub fn project_key(root: &Path, config: &RepoConfig) -> Result<ProjectKey> {
     {
         return ProjectKey::parse(&normalize_remote(&origin));
     }
-    let urls: Vec<String> = local.iter().filter_map(|name| url(name)).collect();
-    match urls.as_slice() {
-        [only] => ProjectKey::parse(&normalize_remote(only)),
-        [] => Err(Error::Refused(
+    let keys: std::collections::BTreeSet<String> = local
+        .iter()
+        .filter_map(|name| url(name))
+        .map(|url| normalize_remote(&url))
+        .collect();
+    let on_github: Vec<&String> = keys
+        .iter()
+        .filter(|key| key.starts_with(GITHUB_PREFIX))
+        .collect();
+    match (keys.len(), on_github.as_slice()) {
+        (0, _) => Err(Error::Refused(
             "no project key: set `project` in .baton/config.toml or add an `origin` remote".into(),
         )),
-        _ => Err(Error::Refused(format!(
-            "no project key: {} remotes and none named `origin`; set `project` in .baton/config.toml \
-             or name one of them `origin`",
-            urls.len()
+        (1, _) => ProjectKey::parse(keys.first().expect("one key")),
+        (_, [only]) => ProjectKey::parse(only),
+        (n, github) => Err(Error::Refused(format!(
+            "no project key: the remotes name {n} different repositories, none of them `origin` and {} \
+             of them on github.com; set `project` in .baton/config.toml or name one of them `origin`",
+            match github.len() {
+                0 => "none".to_owned(),
+                k => k.to_string(),
+            }
         ))),
     }
 }

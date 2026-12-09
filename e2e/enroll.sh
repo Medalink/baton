@@ -273,6 +273,17 @@ check "its earlier worktree stopped too" test ! -e "$SIDE/refs/baton/r4"
 
 git -C "$O" remote set-url upstream https://github.com/E2E/renamed.git
 if turn_lands "$TMP/o-wt3" r5; then ok "putting the remote back enrolls it again at once"; else bad "the restored remote was not noticed"; fi
+
+git -C "$O" remote add mirror ssh://git@mirror.example/srv/renamed.git
+linked "$O" "$TMP/o-wt4" ob4 o4.txt
+if turn_lands "$TMP/o-wt4" r7; then ok "with no origin and a second remote off github.com, the github.com remote keys the project"; else bad "a github.com remote beside a mirror did not key the project"; fi
+git -C "$O" remote add fork https://github.com/E2E/fork.git
+linked "$O" "$TMP/o-wt5" ob5 o5.txt
+payload "$TMP/payload.json" "$TMP/o-wt5" r8
+"$BIN" hook claude <"$TMP/payload.json"
+if wait_log "dropped a turn from $(wp "$TMP/o-wt5"): no project key: the remotes name 3 different repositories, none of them \`origin\` and 2 of them on github.com" 10000; then ok "two github.com remotes naming different repositories key nothing, and the log says why"; else bad "a repository with two github.com remotes and no origin was not refused"; fi
+check "nothing was recorded for it" test ! -e "$SIDE/refs/baton/r8"
+git -C "$O" remote remove fork
 section_end
 
 # --------------------------------------------------------------------------------------------------
