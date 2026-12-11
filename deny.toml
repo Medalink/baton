@@ -5,10 +5,7 @@ all-features = true
 
 [advisories]
 # Name each accepted advisory with its reason: { id = "RUSTSEC-YYYY-NNNN", reason = "..." }.
-ignore = [
-  { id = "RUSTSEC-2026-0649", reason = "serde_json 1.0.157 published 2026-12-07; waits for 7-day cooldown (2026-12-14)" },
-  { id = "RUSTSEC-2026-0650", reason = "serde_json 1.0.157 published 2026-12-07; waits for 7-day cooldown (2026-12-14)" },
-]
+ignore = []
 
 [licenses]
 private = { ignore = true } # our own crates carry LicenseRef-Proprietary and are never published
