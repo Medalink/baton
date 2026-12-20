@@ -381,8 +381,15 @@ wire_lines() { # wire_lines case text
 real_dirs=()
 case ${OSTYPE:-} in
   msys* | cygwin*) real_dirs=("${LOCALAPPDATA:-}/baton" "${APPDATA:-}/baton") ;;
-  darwin*) real_dirs=("$HOME/Library/Application Support/baton") ;;
-  *) real_dirs=("${XDG_DATA_HOME:-$HOME/.local/share}/baton" "${XDG_CONFIG_HOME:-$HOME/.config}/baton") ;;
+  *)
+    export HOME="$TMP/home-no-live-daemon-writes"
+    unset XDG_DATA_HOME XDG_CONFIG_HOME
+    mkdir -p "$HOME"
+    case ${OSTYPE:-} in
+      darwin*) real_dirs=("$HOME/Library/Application Support/baton") ;;
+      *) real_dirs=("$HOME/.local/share/baton" "$HOME/.config/baton") ;;
+    esac
+    ;;
 esac
 real_before=""
 for d in "${real_dirs[@]}"; do
