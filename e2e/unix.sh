@@ -9,8 +9,10 @@
 #
 # The other suites set BATON_HOME, which short-circuits the XDG lookup; this one leaves it unset and points
 # HOME, the XDG variables and TMPDIR into one temp dir instead, so the real data and config dirs stay
-# untouched. Linux and macOS only (it exits 0 on Windows). Needs bash, git, ps, stat. The watch-limit section
-# needs `unshare --user` and is skipped without it.
+# untouched. The last section checks that no real dir was created and that no file in one names the temp dir;
+# their mtimes prove nothing, because a baton daemon the user runs rewrites them while the suite runs. Linux
+# and macOS only (it exits 0 on Windows). Needs bash, git, ps, stat, find, grep. The watch-limit section needs
+# `unshare --user` and is skipped without it.
 
 set -u
 export LC_ALL=C
@@ -116,7 +118,9 @@ git -C "$REPO" add -A
 git -C "$REPO" commit -q -m initial
 DATA="$HOME/.local/share/baton"
 
-real_before=$(stat -c %Y "$REAL_HOME/.local/share/baton" 2>/dev/null || stat -f %m "$REAL_HOME/.local/share/baton" 2>/dev/null || echo none)
+REAL_DIRS=("$REAL_HOME/.local/share/baton" "$REAL_HOME/.config/baton" "$REAL_HOME/Library/Application Support/baton")
+real_present() { local d out=""; for d in "${REAL_DIRS[@]}"; do [[ -e $d ]] && out+="$d;"; done; printf '%s' "$out"; }
+real_before=$(real_present)
 
 # --------------------------------------------------------------------------------------------------
 section "the socket in the data dir"
@@ -326,8 +330,12 @@ fi
 section_end
 
 section "the real data dir was not touched"
-real_after=$(stat -c %Y "$REAL_HOME/.local/share/baton" 2>/dev/null || stat -f %m "$REAL_HOME/.local/share/baton" 2>/dev/null || echo none)
-eq "the real data dir was not created or modified" "$real_before" "$real_after"
+eq "no real data or config dir was created" "$real_before" "$(real_present)"
+real_hits=""
+for d in "${REAL_DIRS[@]}"; do
+  [[ -d $d ]] && real_hits+=$(find "$d" -maxdepth 1 -type f -exec grep -lF -- "$TMP" {} + 2>/dev/null)
+done
+eq "no file in the real data or config dir names this run's temp dir" "" "$real_hits"
 section_end
 
 # --------------------------------------------------------------------------------------------------
