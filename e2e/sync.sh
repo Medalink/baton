@@ -7,7 +7,7 @@
 #   BATON_E2E_BIG_REPO=/path/to/a/large/repo   the tree copied for the latency run (git archive HEAD); without it
 #                                   the latency run is skipped, except on the owner's Windows box
 #   BATON_E2E_TURNS=100             turns timed in the latency run
-#   BATON_E2E_PORT=28880            the main server; the TLS, command-auth and raw-wire servers take the next three
+#   BATON_E2E_PORT=28880            the main server; the TLS, command-auth and raw-wire servers and the heads relay take the next four
 #   BATON_E2E_BURST=30              threads in the burst
 #   BATON_E2E_KILL_ROUNDS=8         times the server is killed mid-push
 #
@@ -16,6 +16,8 @@
 # The sections that send what no daemon would (hostile trees, floods, stalled readers, a revoked session)
 # drive e2e/wire.py, a raw baton.v1 client that needs Python 3.8 or newer and nothing else; without it they
 # fail one check instead of passing silently. They take about two minutes, most of it waiting out timeouts.
+# e2e/chunk_relay.py, on the same Python, sits between one daemon and the server and holds back each untagged
+# `heads` message, so a project's heads arrive apart as they can over a real network.
 
 set -u
 export LC_ALL=C
@@ -584,107 +586,10 @@ section "a project with more than 1,000 heads is not pushed in full on subscribe
 RELAY_PORT=$((PORT + 4))
 F_URL="$URL"
 RELAY_PID=""
-if [[ -n $WIRE_PY ]]; then
-  cat >"$TMP/chunk-relay.py" <<'EOF'
-import json, socket, struct, sys, threading, time
-
-listen_port, target_port, pause_s = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
-
-def pipe_up(src, dst):
-    try:
-        while True:
-            data = src.recv(65536)
-            if not data:
-                break
-            dst.sendall(data)
-    except OSError:
-        pass
-    finally:
-        for s in (src, dst):
-            try: s.shutdown(socket.SHUT_RDWR)
-            except OSError: pass
-
-def recv_exact(sock, buf, n):
-    while len(buf) < n:
-        chunk = sock.recv(65536)
-        if not chunk:
-            return None, b""
-        buf.extend(chunk)
-    out = bytes(buf[:n])
-    del buf[:n]
-    return out, buf
-
-def pipe_down(src, dst):
-    buf = bytearray()
-    try:
-        while True:
-            idx = buf.find(b"\r\n\r\n")
-            if idx != -1:
-                head = bytes(buf[:idx + 4])
-                del buf[:idx + 4]
-                dst.sendall(head)
-                break
-            chunk = src.recv(65536)
-            if not chunk:
-                return
-            buf.extend(chunk)
-        while True:
-            hdr, buf = recv_exact(src, buf, 2)
-            if hdr is None:
-                break
-            opcode = hdr[0] & 0x0F
-            length = hdr[1] & 0x7F
-            extra = b""
-            if length == 126:
-                extra, buf = recv_exact(src, buf, 2)
-                if extra is None:
-                    break
-                length = struct.unpack("!H", extra)[0]
-            elif length == 127:
-                extra, buf = recv_exact(src, buf, 8)
-                if extra is None:
-                    break
-                length = struct.unpack("!Q", extra)[0]
-            payload, buf = recv_exact(src, buf, length)
-            if payload is None:
-                break
-            dst.sendall(hdr + extra + payload)
-            if opcode == 2 and payload[:1] == b"\x00":
-                try:
-                    msg = json.loads(payload[1:])
-                except ValueError:
-                    msg = None
-                if isinstance(msg, dict) and msg.get("t") == "heads" and "project" not in msg:
-                    time.sleep(pause_s)
-    except OSError:
-        pass
-    finally:
-        for s in (src, dst):
-            try: s.shutdown(socket.SHUT_RDWR)
-            except OSError: pass
-
-def handle(client):
-    try:
-        upstream = socket.create_connection(("127.0.0.1", target_port), timeout=5)
-    except OSError:
-        client.close()
-        return
-    t1 = threading.Thread(target=pipe_up, args=(client, upstream), daemon=True)
-    t2 = threading.Thread(target=pipe_down, args=(upstream, client), daemon=True)
-    t1.start(); t2.start()
-    t1.join(); t2.join()
-    client.close(); upstream.close()
-
-srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("127.0.0.1", listen_port))
-srv.listen(16)
-print("ready", flush=True)
-while True:
-    conn, _ = srv.accept()
-    threading.Thread(target=handle, args=(conn,), daemon=True).start()
-EOF
-  "$WIRE_PY" -I "$TMP/chunk-relay.py" "$RELAY_PORT" "$PORT" 0.2 >"$TMP/chunk-relay.log" 2>&1 &
+if [[ -z $WIRE_PY ]]; then
+  bad "Python 3.8 or newer is needed to split the heads that answer the subscribe"
+else
+  "$WIRE_PY" -I "$(wp "$root/e2e/chunk_relay.py")" "$RELAY_PORT" "$PORT" 0.2 >"$TMP/chunk-relay.log" 2>&1 &
   RELAY_PID=$(native_pid $!)
   BG_PIDS+=("$RELAY_PID")
   await "the chunk relay listens on $RELAY_PORT" 5000 log_has "$TMP/chunk-relay.log" "ready"
