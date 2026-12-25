@@ -274,9 +274,6 @@ impl Session<'_> {
             self.me,
             self.projects.len()
         ));
-        for key in std::mem::take(&mut self.dirty) {
-            self.push(&key).await?;
-        }
 
         let mut beat = interval(HEARTBEAT);
         beat.tick().await;
@@ -382,7 +379,9 @@ impl Session<'_> {
             if !self.projects.contains_key(&head.project) {
                 continue;
             }
-            self.unsynced.insert(head.project.clone());
+            if !self.tags_heads {
+                self.unsynced.insert(head.project.clone());
+            }
             self.heads
                 .insert((head.project, head.thread), (head.tip, head.owner));
         }
@@ -485,6 +484,10 @@ impl Session<'_> {
         let Some(writer) = self.writer(&key.0) else {
             return Ok(());
         };
+        if self.heads_due > 0 || self.awaiting.contains(&key.0) {
+            self.dirty.insert(key.clone());
+            return Ok(());
+        }
         let head = self.heads.get(key).cloned();
         if let Some((_, owner)) = head.as_ref().filter(|(_, owner)| owner != &self.me) {
             self.log.line(&format!(

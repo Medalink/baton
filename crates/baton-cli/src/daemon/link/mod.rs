@@ -75,7 +75,7 @@ pub struct Handoff<'a> {
     pub machine: &'a MachineId,
     pub rx: &'a mut UnboundedReceiver<Cmd>,
     pub projects: &'a mut Projects,
-    /// Turns recorded before the connection, pushed right after `welcome`.
+    /// Turns recorded before the connection, pushed once their project's heads have arrived.
     pub dirty: BTreeSet<Key>,
     pub log: &'a Log,
     pub spill: Option<PathBuf>,

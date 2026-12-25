@@ -580,10 +580,7 @@ contains "E records a second turn" "$out" "t9@2"
 await "the second turn reaches the server" 10000 server_tip_is t9 "$(tip_on e t9)"
 section_end
 
-# ==================================================================================================
 section "a project with more than 1,000 heads is not pushed in full on subscribe or reconnect"
-# A tiny TCP relay forwards byte-for-byte between F and the real server, pausing 200 ms after an untagged
-# `heads` frame so chunk 1 and chunk 2 arrive in separate reads rather than one loopback drain.
 RELAY_PORT=$((PORT + 4))
 F_URL="$URL"
 RELAY_PID=""
@@ -713,7 +710,6 @@ done >"$TMP/manyth-refs"
 check "planted 1,000 refs in F's side repo" gitd "$(side_of f manyth)" update-ref --stdin <"$TMP/manyth-refs"
 check "planted 1,000 refs in the server repo" gitd "$(srv_repo manyth)" update-ref --stdin <"$TMP/manyth-refs"
 eq "F's log has one push of t9 before re-enrolling" "1" "$(grep -c 'push t9 .* sent objects' "$(dlog f)")"
-# Enroll starts a fresh daemon with 0 projects, so it sends hello with [] and subscribes mid-session.
 out=$(bt f enroll "$(wp "$(repo_of f)")" 2>&1)
 contains "F enrolls again while the link is up" "$out" "enrolled"
 await "F's daemon connects with 0 projects" 10000 log_has "$(dlog f)" "sync: connected as f with 0 projects"
