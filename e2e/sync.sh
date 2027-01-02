@@ -666,6 +666,43 @@ eq "B holds $BURST burst refs" "$BURST" "$(ls "$(side_of b)/refs/baton" | grep -
 check "the server repo is clean after the burst" gitd "$SRV_GIT" fsck --strict --no-dangling
 section_end
 
+SHARED_THREADS=12
+section "a machine subscribing to $SHARED_THREADS threads that share a tree downloads it once"
+add_device g
+add_device h
+mk_machine g g "$URL" "$TMP/token-g"
+mk_machine h h "$URL" "$TMP/token-h"
+mkmin g sharedtree
+mkmin h sharedtree
+out=$(bt g enroll "$(wp "$(repo_of g)")" 2>&1)
+contains "G enrolls its repository" "$out" "enrolled"
+await "G's daemon connects" 10000 log_has "$(dlog g)" "connected as g"
+mkdir -p "$(repo_of g)/shared"
+awk -v dir="$(repo_of g)" 'BEGIN { for (f = 1; f <= 200; f++) { p = sprintf("%s/shared/f%03d.txt", dir, f)
+  for (l = 1; l <= 40; l++) printf "file %03d line %02d of the work every thread shares here\n", f, l > p
+  close(p) } }'
+shared_bytes=$(cat "$(repo_of g)"/shared/*.txt | wc -c | tr -d ' ')
+for i in $(seq -w 1 "$SHARED_THREADS"); do
+  printf 'thread %s\n' "$i" >"$(repo_of g)/own-$i.txt"
+  turn_as g "sh-$i" "shared tree $i" >/dev/null
+done
+shared_on_server() { [[ $(ls "$(srv_repo sharedtree)/refs/baton" 2>/dev/null | grep -c '^sh-') -eq $SHARED_THREADS ]]; }
+await "G's $SHARED_THREADS threads reach the server" 30000 shared_on_server
+out=$(bt h enroll "$(wp "$(repo_of h)")" 2>&1)
+contains "H enrolls its repository" "$out" "enrolled"
+shared_on_h() { [[ $(ls "$(side_of h sharedtree)/refs/baton" 2>/dev/null | grep -c '^sh-') -eq $SHARED_THREADS ]]; }
+await "H follows all $SHARED_THREADS threads" 60000 shared_on_h
+eq "H holds G's tip of the last thread" "$(tip_on g "sh-$SHARED_THREADS" sharedtree)" "$(tip_on h "sh-$SHARED_THREADS" sharedtree)"
+check "H's side repo passes fsck" gitd "$(side_of h sharedtree)" fsck --strict --no-dangling
+h_wanted=$(awk '/session [0-9]+: .* is h$/ { s = $0; sub(/.*session /, "", s); sub(/:.*/, "", s); ids[s] = 1; next }
+  /want of [0-9]+ ids sent [0-9]+ bytes to session [0-9]+$/ { s = $0; sub(/.* session /, "", s)
+    if (s in ids) { b = $0; sub(/.* sent /, "", b); total += b + 0 } }
+  END { print total + 0 }' "$TMP/server-main.log")
+echo "  the server sent H $h_wanted bytes for wants; the shared files are $shared_bytes bytes"
+check "H downloads less than twice the shared files ($h_wanted < 2 x $shared_bytes)" test "$h_wanted" -lt $((2 * shared_bytes))
+check "H downloads at least the shared files once ($h_wanted >= $shared_bytes)" test "$h_wanted" -ge "$shared_bytes"
+section_end
+
 # ==================================================================================================
 section "a revoked token"
 mk_machine d d "$URL" "$TMP/token-d"

@@ -457,14 +457,23 @@ where
         let handle = self.project(project)?;
         let xfer = self.next_xfer();
         let mut rest = ids.as_slice();
+        let mut sent = 0;
         while !rest.is_empty() {
             let (objects, used) = handle.read(rest.to_vec(), READ_BUDGET).await?;
             let mut frames = Vec::new();
             for (kind, id, bytes) in &objects {
+                sent += bytes.len();
                 frames.extend(encode_object(xfer, *kind, *id, bytes));
             }
             self.send_frames(frames).await?;
             rest = &rest[used.max(1).min(rest.len())..];
+        }
+        if self.shared.trace {
+            log(&format!(
+                "want of {} ids sent {sent} bytes to session {}",
+                ids.len(),
+                self.id
+            ));
         }
         self.send(&Control::ObjectsSent { xfer }).await?;
         Ok(())

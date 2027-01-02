@@ -60,6 +60,7 @@ struct Flight {
 struct Follow {
     new: TurnId,
     asked: Vec<Oid>,
+    awaits_want: u64,
 }
 
 struct Session<'a> {
@@ -82,9 +83,10 @@ struct Session<'a> {
     follows: HashMap<Key, Follow>,
     dirty: BTreeSet<Key>,
     follows_due: BTreeSet<(ProjectKey, ThreadId, TurnId)>,
-    /// The threads of the `want`s sent, oldest first. The server answers them in order, and its
-    /// `objects_sent` carries its own transfer number, so order is the only thing that pairs them.
-    waiting: VecDeque<Key>,
+    unanswered_wants: VecDeque<(ProjectKey, Vec<Oid>)>,
+    asked_in_want: HashMap<(ProjectKey, Oid), u64>,
+    wants_sent: u64,
+    wants_answered: u64,
     pool: Pool,
     spill: Option<PathBuf>,
     pending: VecDeque<In>,
@@ -154,7 +156,10 @@ pub async fn run(ws: Ws, handoff: Handoff<'_>) -> End {
         follows: HashMap::new(),
         dirty,
         follows_due: BTreeSet::new(),
-        waiting: VecDeque::new(),
+        unanswered_wants: VecDeque::new(),
+        asked_in_want: HashMap::new(),
+        wants_sent: 0,
+        wants_answered: 0,
         pool: pooled(&spill),
         spill,
         pending: VecDeque::new(),
@@ -350,7 +355,11 @@ impl Session<'_> {
             };
             let key = (project.clone(), thread.clone());
             match self.heads.get(&key) {
-                Some((tip, owner)) if *owner == self.me => self.push(&key).await?,
+                Some((_, owner)) if *owner == self.me => {
+                    self.follows.remove(&key);
+                    self.drop_pool_if_idle();
+                    self.push(&key).await?;
+                }
                 Some((tip, _)) => self.follow(key, *tip).await?,
                 None if self.projects.contains_key(&project) => self.follow(key, tip).await?,
                 None => {}
@@ -427,17 +436,21 @@ impl Session<'_> {
                 self.follow(key, new).await
             }
             Control::ObjectsSent { .. } => {
-                let Some(key) = self.waiting.pop_front() else {
+                let Some((project, ids)) = self.unanswered_wants.pop_front() else {
                     return Ok(());
                 };
-                // A later answer for the same thread is still coming; judge after the last one.
-                if self.waiting.contains(&key) {
-                    return Ok(());
+                self.wants_answered += 1;
+                for id in ids {
+                    self.asked_in_want.remove(&(project.clone(), id));
                 }
-                match self.follows.get(&key).map(|f| f.new) {
-                    Some(new) => self.follow(key, new).await,
-                    None => Ok(()),
+                for (key, f) in &self.follows {
+                    if f.awaits_want == self.wants_answered {
+                        self.follows_due
+                            .insert((key.0.clone(), key.1.clone(), f.new));
+                    }
                 }
+                self.drop_pool_if_idle();
+                Ok(())
             }
             Control::Error { code, message } => {
                 self.log
@@ -735,11 +748,13 @@ impl Session<'_> {
                 self.follows.remove(&key);
             }
             Ok(Landed::Missing(ids)) => {
-                let repeated = self
-                    .follows
-                    .get(&key)
-                    .is_some_and(|f| f.new == new && f.asked == ids);
-                if repeated && self.waiting.contains(&key) {
+                let (repeated, waiting) = self.follows.get(&key).map_or((false, false), |f| {
+                    (
+                        f.new == new && f.asked == ids,
+                        f.awaits_want > self.wants_answered,
+                    )
+                });
+                if repeated && waiting {
                     // The same tip reached us twice (in `welcome`'s heads and as `moved`) while the
                     // `want` for it is still unanswered. Only the answer can say the server lacks them.
                     return Ok(());
@@ -752,15 +767,15 @@ impl Session<'_> {
                         key.1
                     ));
                 } else {
-                    let xfer = self.next_xfer();
-                    self.send(&Control::Want {
-                        xfer,
-                        project: key.0.clone(),
-                        ids: ids.clone(),
-                    })
-                    .await?;
-                    self.waiting.push_back(key.clone());
-                    self.follows.insert(key, Follow { new, asked: ids });
+                    let awaits_want = self.want_unasked(&key.0, &ids).await?;
+                    self.follows.insert(
+                        key,
+                        Follow {
+                            new,
+                            asked: ids,
+                            awaits_want,
+                        },
+                    );
                 }
             }
             Ok(Landed::Rejected(why)) => {
@@ -777,9 +792,41 @@ impl Session<'_> {
                 ));
             }
         }
-        if self.follows.is_empty() {
+        self.drop_pool_if_idle();
+        Ok(())
+    }
+
+    fn drop_pool_if_idle(&mut self) {
+        if self.follows.is_empty() && self.unanswered_wants.is_empty() {
             self.pool = pooled(&self.spill);
         }
-        Ok(())
+    }
+
+    async fn want_unasked(&mut self, project: &ProjectKey, ids: &[Oid]) -> Result<u64> {
+        let mut after = 0;
+        let mut fresh = Vec::new();
+        for id in ids {
+            match self.asked_in_want.get(&(project.clone(), *id)) {
+                Some(number) => after = after.max(*number),
+                None => fresh.push(*id),
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(after);
+        }
+        let xfer = self.next_xfer();
+        self.send(&Control::Want {
+            xfer,
+            project: project.clone(),
+            ids: fresh.clone(),
+        })
+        .await?;
+        self.wants_sent += 1;
+        for id in &fresh {
+            self.asked_in_want
+                .insert((project.clone(), *id), self.wants_sent);
+        }
+        self.unanswered_wants.push_back((project.clone(), fresh));
+        Ok(self.wants_sent)
     }
 }
