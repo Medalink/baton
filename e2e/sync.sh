@@ -122,14 +122,19 @@ summary() {
   echo "first upload of the large tree: ${FIRST_UPLOAD_MS:-n/a} ms"
 }
 
+finish() {
+  summary
+  [[ $fail == 0 ]] && exit 0
+  exit 1
+}
+
 # BATON_E2E_UNTIL=n stops after n sections; BATON_E2E_KEEP=1 leaves the temp dir for a post-mortem.
 UNTIL=${BATON_E2E_UNTIL:-0}
 section_count=0
 
 section() {
   if ((UNTIL > 0 && section_count >= UNTIL)); then
-    summary
-    exit 0
+    finish
   fi
   section_count=$((section_count + 1))
   current=$1
@@ -1302,5 +1307,4 @@ eq "the base repo's HEAD is unchanged" "$BASE_SHA" "$(git -C "$BASE" rev-parse H
 section_end
 
 # --------------------------------------------------------------------------------------------------
-summary
-[[ $fail == 0 ]]
+finish
