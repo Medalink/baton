@@ -4,7 +4,7 @@
 //!
 //! `plan` is pure over a repo and a pool of received objects. `store` writes what a plan names.
 
-use crate::error::{Error, Result};
+use crate::error::{Error, IoContext, Result};
 use crate::id::{Oid, TreeId, TurnId, UnixMillis};
 use crate::names::{self, MAX_TREE_DEPTH, Special};
 use crate::store::{SideRepo, TurnRecord};
@@ -46,12 +46,20 @@ impl Held {
         }
     }
 
-    fn read(&self) -> Option<Arc<[u8]>> {
+    fn read(&self, id: &Oid) -> Result<Arc<[u8]>> {
         match self {
-            Self::Mem(bytes) => Some(bytes.clone()),
-            Self::Disk { file, .. } => {
-                let bytes = std::fs::read(&file.0).ok()?;
-                Some(Arc::from(bytes.into_boxed_slice()))
+            Self::Mem(bytes) => Ok(bytes.clone()),
+            Self::Disk { file, len } => {
+                let context = || format!("reading spilled object {id} from {}", file.0.display());
+                let bytes = std::fs::read(&file.0).ctx(context)?;
+                if bytes.len() != *len {
+                    let short = format!("{} bytes where {len} were written", bytes.len());
+                    return Err(Error::io(
+                        context(),
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, short),
+                    ));
+                }
+                Ok(Arc::from(bytes.into_boxed_slice()))
             }
         }
     }
@@ -172,15 +180,46 @@ impl Pool {
         self.objects.is_empty()
     }
 
-    pub fn get(&self, id: &Oid) -> Option<(ObjectKind, Arc<[u8]>)> {
-        let (kind, held) = self.objects.get(id)?;
+    pub fn kind(&self, id: &Oid) -> Option<ObjectKind> {
+        self.objects.get(id).map(|(kind, _)| *kind)
+    }
+
+    pub fn len_of(&self, id: &Oid) -> Option<usize> {
+        self.objects.get(id).map(|(_, held)| held.len())
+    }
+
+    pub fn forget_unreadable(&mut self) -> HashSet<Oid> {
+        let mut dropped = HashSet::new();
+        self.objects.retain(|id, (_, held)| {
+            let Held::Disk { file, len } = held else {
+                return true;
+            };
+            if spill_intact(&file.0, *len) {
+                return true;
+            }
+            dropped.insert(*id);
+            false
+        });
+        if !dropped.is_empty() {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            for id in &dropped {
+                cache.remove(id);
+            }
+        }
+        dropped
+    }
+
+    pub fn get(&self, id: &Oid) -> Result<Option<(ObjectKind, Arc<[u8]>)>> {
+        let Some((kind, held)) = self.objects.get(id) else {
+            return Ok(None);
+        };
         if let Held::Mem(bytes) = held {
-            return Some((*kind, bytes.clone()));
+            return Ok(Some((*kind, bytes.clone())));
         }
         if let Some(bytes) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
-            return Some((*kind, bytes.clone()));
+            return Ok(Some((*kind, bytes.clone())));
         }
-        let bytes = held.read()?;
+        let bytes = held.read(id)?;
         if bytes.len() <= CACHE_OBJECT_MAX {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= CACHE_MAX {
@@ -188,8 +227,14 @@ impl Pool {
             }
             cache.insert(*id, bytes.clone());
         }
-        Some((*kind, bytes))
+        Ok(Some((*kind, bytes)))
     }
+}
+
+fn spill_intact(path: &Path, len: usize) -> bool {
+    std::fs::File::open(path)
+        .and_then(|file| file.metadata())
+        .is_ok_and(|meta| meta.is_file() && meta.len() == len as u64)
 }
 
 fn hex(id: &Oid) -> String {
@@ -324,6 +369,23 @@ fn store_err(e: Error) -> String {
     format!("reading the stored objects failed: {e}")
 }
 
+enum Stop {
+    Invalid(String),
+    Failed(Error),
+}
+
+impl From<String> for Stop {
+    fn from(reason: String) -> Self {
+        Self::Invalid(reason)
+    }
+}
+
+impl From<Error> for Stop {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
 impl Walk<'_> {
     fn want(&mut self, id: Oid) {
         if self.missing.len() < IDS_PER_MESSAGE && !self.missing.contains(&id) {
@@ -333,7 +395,7 @@ impl Walk<'_> {
 
     /// Walks the new part of the tree `root` without recursion, so no input can exhaust the stack.
     /// `old` is the same path in the parent turn. An entry equal to the parent's is complete already.
-    fn tree(&mut self, root: Oid, old: Option<Oid>) -> std::result::Result<(), String> {
+    fn tree(&mut self, root: Oid, old: Option<Oid>) -> std::result::Result<(), Stop> {
         let mut stack: Vec<Frame> = Vec::new();
         stack.extend(self.open(root, old, 0)?);
         while let Some(top) = stack.last_mut() {
@@ -368,9 +430,11 @@ impl Walk<'_> {
         id: Oid,
         old: Option<Oid>,
         depth: usize,
-    ) -> std::result::Result<Option<Frame>, String> {
+    ) -> std::result::Result<Option<Frame>, Stop> {
         if depth > MAX_TREE_DEPTH {
-            return Err(format!("trees are nested deeper than {MAX_TREE_DEPTH}"));
+            return Err(Stop::Invalid(format!(
+                "trees are nested deeper than {MAX_TREE_DEPTH}"
+            )));
         }
         if Some(id) == old {
             return Ok(None);
@@ -379,17 +443,16 @@ impl Walk<'_> {
             self.fits(id, depth)?;
             return Ok(None);
         }
-        let pool = self.pool;
-        let Some((kind, pooled)) = pool.get(&id) else {
+        let Some((kind, pooled)) = self.pool.get(&id)? else {
             match self.repo.object_kind(id).map_err(store_err)? {
                 None => self.want(id),
                 Some(ObjectKind::Tree) => self.fits(id, depth)?,
-                Some(_) => return Err(format!("{id} is not a tree")),
+                Some(_) => return Err(Stop::Invalid(format!("{id} is not a tree"))),
             }
             return Ok(None);
         };
         if kind != ObjectKind::Tree {
-            return Err(format!("{id} is not a tree"));
+            return Err(Stop::Invalid(format!("{id} is not a tree")));
         }
         let entries = parse_tree(&pooled)?;
         let before = match old {
@@ -404,16 +467,18 @@ impl Walk<'_> {
     }
 
     /// A tree met at `depth` that is not walked here must still fit below it, whatever it holds.
-    fn fits(&mut self, id: Oid, depth: usize) -> std::result::Result<(), String> {
+    fn fits(&mut self, id: Oid, depth: usize) -> std::result::Result<(), Stop> {
         if depth + self.height(id)? > MAX_TREE_DEPTH {
-            return Err(format!("trees are nested deeper than {MAX_TREE_DEPTH}"));
+            return Err(Stop::Invalid(format!(
+                "trees are nested deeper than {MAX_TREE_DEPTH}"
+            )));
         }
         Ok(())
     }
 
     /// How many trees nest below `root`, read from the pool and the repo. A tree not received yet
     /// counts as empty, since the plan asks for it and checks again when it arrives.
-    fn height(&mut self, root: Oid) -> std::result::Result<usize, String> {
+    fn height(&mut self, root: Oid) -> std::result::Result<usize, Stop> {
         struct Level {
             id: Oid,
             kids: std::vec::IntoIter<Oid>,
@@ -440,7 +505,9 @@ impl Walk<'_> {
                     continue;
                 }
                 if stack.len() > MAX_TREE_DEPTH {
-                    return Err(format!("trees are nested deeper than {MAX_TREE_DEPTH}"));
+                    return Err(Stop::Invalid(format!(
+                        "trees are nested deeper than {MAX_TREE_DEPTH}"
+                    )));
                 }
                 let (kids, complete) = self.child_trees(kid)?;
                 stack.push(Level {
@@ -474,16 +541,16 @@ impl Walk<'_> {
     /// are all present: a missing subtree counts as empty here and would cap a later push too low.
     fn remember_height(&mut self, id: Oid, height: usize, complete: bool) {
         self.heights.insert(id, height);
-        if complete && self.pool.get(&id).is_none() {
+        if complete && self.pool.kind(&id).is_none() {
             self.repo.remember_height(id, height);
         }
     }
 
     /// The child trees of `id`, and whether `id` itself is present in the pool or the repo.
-    fn child_trees(&self, id: Oid) -> std::result::Result<(Vec<Oid>, bool), String> {
+    fn child_trees(&self, id: Oid) -> std::result::Result<(Vec<Oid>, bool), Stop> {
         let stored;
         let pooled;
-        let bytes: &[u8] = match self.pool.get(&id) {
+        let bytes: &[u8] = match self.pool.get(&id)? {
             Some((_, bytes)) => {
                 pooled = bytes;
                 &pooled
@@ -508,14 +575,14 @@ impl Walk<'_> {
         Ok((kids, true))
     }
 
-    fn blob(&mut self, id: Oid, special: Option<Special>) -> std::result::Result<(), String> {
+    fn blob(&mut self, id: Oid, special: Option<Special>) -> std::result::Result<(), Stop> {
         if self.blobbed.insert(id) {
-            match self.pool.get(&id) {
-                Some((ObjectKind::Blob, _)) => self.blobs.push(id),
-                Some(_) => return Err(format!("{id} is not a blob")),
+            match self.pool.kind(&id) {
+                Some(ObjectKind::Blob) => self.blobs.push(id),
+                Some(_) => return Err(Stop::Invalid(format!("{id} is not a blob"))),
                 None => match self.repo.object_kind(id).map_err(store_err)? {
                     Some(ObjectKind::Blob) => {}
-                    Some(_) => return Err(format!("{id} is not a blob")),
+                    Some(_) => return Err(Stop::Invalid(format!("{id} is not a blob"))),
                     None => self.want(id),
                 },
             }
@@ -530,10 +597,10 @@ impl Walk<'_> {
 
     /// git checks `.gitmodules` and `.gitattributes` by content, so the blob is read here when it is
     /// stored and awaited when it is not.
-    fn check_content(&mut self, id: Oid, special: Special) -> std::result::Result<(), String> {
+    fn check_content(&mut self, id: Oid, special: Special) -> std::result::Result<(), Stop> {
         let stored;
         let pooled;
-        let bytes: &[u8] = match self.pool.get(&id) {
+        let bytes: &[u8] = match self.pool.get(&id)? {
             Some((_, bytes)) => {
                 pooled = bytes;
                 &pooled
@@ -589,22 +656,22 @@ pub fn plan(repo: &SideRepo, pool: &Pool, tip: TurnId, stop: Option<TurnId>) -> 
         trees: Vec::new(),
         missing: Vec::new(),
     };
-    let mut commits: Vec<(Oid, ParsedCommit)> = Vec::new();
+    let mut commits: Vec<(Oid, ParsedCommit, bool)> = Vec::new();
     let mut next = Some(tip);
     while let Some(id) = next.filter(|id| Some(*id) != stop) {
         if commits.len() >= MAX_CHAIN {
             return Ok(Verdict::Invalid("the chain of turns is too long".into()));
         }
         let oid = Oid::from(id);
-        let found = match pool.get(&oid) {
-            Some((kind, bytes)) => Some((kind, bytes.to_vec())),
+        let found = match pool.get(&oid)? {
+            Some((kind, bytes)) => Some((kind, bytes.to_vec(), true)),
             None => match repo.object_kind(oid)? {
-                Some(ObjectKind::Commit) => repo.read_raw(oid)?,
+                Some(ObjectKind::Commit) => repo.read_raw(oid)?.map(|(k, b)| (k, b, false)),
                 Some(_) => return Ok(Verdict::Invalid(format!("{id} is not a commit"))),
                 None => None,
             },
         };
-        let Some((kind, bytes)) = found else {
+        let Some((kind, bytes, pooled)) = found else {
             walk.want(oid);
             break;
         };
@@ -616,7 +683,7 @@ pub fn plan(repo: &SideRepo, pool: &Pool, tip: TurnId, stop: Option<TurnId>) -> 
             Err(reason) => return Ok(Verdict::Invalid(format!("commit {id}: {reason}"))),
         };
         next = parsed.parent;
-        commits.push((oid, parsed));
+        commits.push((oid, parsed, pooled));
         if next.is_none() && stop.is_some() {
             return Ok(Verdict::Invalid(
                 "the tip does not descend from the thread's current turn".into(),
@@ -627,12 +694,14 @@ pub fn plan(repo: &SideRepo, pool: &Pool, tip: TurnId, stop: Option<TurnId>) -> 
 
     let mut before = commits
         .first()
-        .and_then(|(_, c)| c.parent)
+        .and_then(|(_, c, _)| c.parent)
         .and_then(|parent| repo.read_turn(parent).ok())
         .map(|record| Oid::from(record.tree));
-    for (_, commit) in &commits {
-        if let Err(reason) = walk.tree(Oid::from(commit.tree), before) {
-            return Ok(Verdict::Invalid(reason));
+    for (_, commit, _) in &commits {
+        match walk.tree(Oid::from(commit.tree), before) {
+            Ok(()) => {}
+            Err(Stop::Invalid(reason)) => return Ok(Verdict::Invalid(reason)),
+            Err(Stop::Failed(error)) => return Err(error),
         }
         before = Some(Oid::from(commit.tree));
     }
@@ -647,8 +716,10 @@ pub fn plan(repo: &SideRepo, pool: &Pool, tip: TurnId, stop: Option<TurnId>) -> 
         .chain(walk.trees.iter().map(|id| (ObjectKind::Tree, *id)))
         .collect();
     let mut chain = Vec::with_capacity(commits.len());
-    for (oid, commit) in commits {
-        write.push((ObjectKind::Commit, oid));
+    for (oid, commit, pooled) in commits {
+        if pooled {
+            write.push((ObjectKind::Commit, oid));
+        }
         chain.push(TurnRecord {
             id: TurnId::from_oid(oid),
             tree: commit.tree,
@@ -663,8 +734,10 @@ pub fn plan(repo: &SideRepo, pool: &Pool, tip: TurnId, stop: Option<TurnId>) -> 
 /// Stores what a plan names: blobs, then trees with children first, then commits oldest first.
 pub fn store(repo: &SideRepo, pool: &Pool, plan: &Intake) -> Result<()> {
     for (kind, id) in &plan.write {
-        let Some((_, bytes)) = pool.get(id) else {
-            continue;
+        let Some((_, bytes)) = pool.get(id)? else {
+            return Err(Error::Git(format!(
+                "object {id} the plan named is no longer pooled"
+            )));
         };
         let stored = repo.write_raw(*kind, &bytes)?;
         if stored != *id {

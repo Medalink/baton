@@ -354,23 +354,50 @@ impl Worker {
             log(&format!("project {}: index update failed: {e}", self.key));
         }
 
-        let objects: Vec<_> = intake
+        let inline = intake
             .write
             .iter()
-            .filter_map(|(kind, id)| pool.get(id).map(|(_, bytes)| (*kind, *id, bytes.clone())))
-            .collect();
-        let inline = objects.iter().map(|(_, _, b)| b.len()).sum::<usize>() <= INLINE_MAX;
+            .try_fold(0usize, |sum, (_, id)| {
+                pool.len_of(id).map(|len| sum.saturating_add(len))
+            })
+            .is_some_and(|total| total <= INLINE_MAX);
+        let objects = if inline {
+            inline_objects(&pool, &intake.write).unwrap_or_else(|e| {
+                log(&format!(
+                    "project {}: {e}; moved {thread} without inline objects",
+                    self.key
+                ));
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
         let _ = self.events.send(Arc::new(Event {
             project: self.key.clone(),
             thread,
             old: expected,
             new,
             meta,
-            objects: if inline { objects } else { Vec::new() },
+            objects,
             origin,
         }));
         Ok(Outcome::Advanced)
     }
+}
+
+type InlineObject = (ObjectKind, Oid, Arc<[u8]>);
+
+fn inline_objects(
+    pool: &Pool,
+    write: &[(ObjectKind, Oid)],
+) -> baton_core::Result<Vec<InlineObject>> {
+    let mut out = Vec::with_capacity(write.len());
+    for (kind, id) in write {
+        if let Some((_, bytes)) = pool.get(id)? {
+            out.push((*kind, *id, bytes));
+        }
+    }
+    Ok(out)
 }
 
 fn read_heads_off_writer(key: &ProjectKey, dir: &Path) -> Result<Vec<Head>> {

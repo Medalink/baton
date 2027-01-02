@@ -441,7 +441,10 @@ impl Session<'_> {
                 };
                 self.wants_answered += 1;
                 for id in ids {
-                    self.asked_in_want.remove(&(project.clone(), id));
+                    let key = (project.clone(), id);
+                    if self.asked_in_want.get(&key) == Some(&self.wants_answered) {
+                        self.asked_in_want.remove(&key);
+                    }
                 }
                 for (key, f) in &self.follows {
                     if f.awaits_want == self.wants_answered {
@@ -794,6 +797,22 @@ impl Session<'_> {
                     new.short(),
                     key.1
                 ));
+                let dropped = self.pool.forget_unreadable();
+                if !dropped.is_empty() {
+                    self.asked_in_want
+                        .retain(|(_, id), _| !dropped.contains(id));
+                    for follow in self.follows.values_mut() {
+                        if follow.asked.iter().any(|id| dropped.contains(id)) {
+                            follow.asked.clear();
+                        }
+                    }
+                    self.follows_due.insert((key.0.clone(), key.1.clone(), new));
+                    self.log.line(&format!(
+                        "sync: asking again for {} unreadable spilled objects of {}",
+                        dropped.len(),
+                        key.1
+                    ));
+                }
             }
         }
         self.drop_pool_if_idle();
