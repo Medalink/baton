@@ -430,7 +430,12 @@ fn ingest(repo: &SideRepo, thread: &ThreadId, new: TurnId, pool: &Pool) -> Resul
             new.short()
         ))),
         TipMove::Moved => {
-            let stored = intake.write.into_iter().map(|(_, id)| id).collect();
+            let stored = intake
+                .write
+                .into_iter()
+                .map(|(_, id)| id)
+                .filter(|id| repo.has_object(*id))
+                .collect();
             let record = intake
                 .chain
                 .into_iter()

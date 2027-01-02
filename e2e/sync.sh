@@ -666,6 +666,13 @@ eq "B holds $BURST burst refs" "$BURST" "$(ls "$(side_of b)/refs/baton" | grep -
 check "the server repo is clean after the burst" gitd "$SRV_GIT" fsck --strict --no-dangling
 section_end
 
+mk_shared_files() {
+  mkdir -p "$1/shared"
+  awk -v dir="$1" 'BEGIN { for (f = 1; f <= 200; f++) { p = sprintf("%s/shared/f%03d.txt", dir, f)
+    for (l = 1; l <= 40; l++) printf "file %03d line %02d of the work every thread shares here\n", f, l > p
+    close(p) } }'
+}
+
 SHARED_THREADS=12
 section "a machine subscribing to $SHARED_THREADS threads that share a tree downloads it once"
 add_device g
@@ -677,10 +684,7 @@ mkmin h sharedtree
 out=$(bt g enroll "$(wp "$(repo_of g)")" 2>&1)
 contains "G enrolls its repository" "$out" "enrolled"
 await "G's daemon connects" 10000 log_has "$(dlog g)" "connected as g"
-mkdir -p "$(repo_of g)/shared"
-awk -v dir="$(repo_of g)" 'BEGIN { for (f = 1; f <= 200; f++) { p = sprintf("%s/shared/f%03d.txt", dir, f)
-  for (l = 1; l <= 40; l++) printf "file %03d line %02d of the work every thread shares here\n", f, l > p
-  close(p) } }'
+mk_shared_files "$(repo_of g)"
 shared_bytes=$(cat "$(repo_of g)"/shared/*.txt | wc -c | tr -d ' ')
 for i in $(seq -w 1 "$SHARED_THREADS"); do
   printf 'thread %s\n' "$i" >"$(repo_of g)/own-$i.txt"
@@ -708,6 +712,64 @@ h_stored=$(awk '/ follow sh-[^ ]+ .* stored seq=[0-9]+ objects=[0-9]+ / {
   END { print total + 0 }' "$(dlog h)")
 echo "  H stored $h_stored objects across $SHARED_THREADS threads; 200 files are shared"
 check "H stores less than twice the shared files ($h_stored < 400)" test "$h_stored" -gt 0 -a "$h_stored" -lt 400
+section_end
+
+TWO_PROJ_THREADS=6
+section "a machine following two projects that share a tree stores it once per project"
+add_device i
+add_device j
+mk_machine i i "$URL" "$TMP/token-i"
+mk_machine j j "$URL" "$TMP/token-j"
+mkmin i1 shareone
+mkmin i2 sharetwo
+mkmin j1 shareone
+mkmin j2 sharetwo
+out=$(bt i enroll "$(wp "$(repo_of i1)")" 2>&1)
+contains "I enrolls shareone" "$out" "enrolled"
+out=$(bt i enroll "$(wp "$(repo_of i2)")" 2>&1)
+contains "I enrolls sharetwo" "$out" "enrolled"
+await "I's daemon connects" 10000 log_has "$(dlog i)" "connected as i"
+await "I subscribes to sharetwo" 10000 log_has "$(dlog i)" "enrolled project=github.com/e2e/sharetwo"
+mk_shared_files "$(repo_of i1)"
+mk_shared_files "$(repo_of i2)"
+for idx in $(seq -w 1 "$TWO_PROJ_THREADS"); do
+  printf 'shareone thread %s\n' "$idx" >"$(repo_of i1)/own-$idx.txt"
+  (cd "$(repo_of i1)" && BATON_HOME=$(home_of i) "$BIN" turn --thread "p1-$idx" --message "shareone $idx" >/dev/null 2>&1)
+  printf 'sharetwo thread %s\n' "$idx" >"$(repo_of i2)/own-$idx.txt"
+  (cd "$(repo_of i2)" && BATON_HOME=$(home_of i) "$BIN" turn --thread "p2-$idx" --message "sharetwo $idx" >/dev/null 2>&1)
+done
+two_proj_on_server() {
+  [[ $(ls "$(srv_repo shareone)/refs/baton" 2>/dev/null | grep -c '^p1-') -eq $TWO_PROJ_THREADS &&
+    $(ls "$(srv_repo sharetwo)/refs/baton" 2>/dev/null | grep -c '^p2-') -eq $TWO_PROJ_THREADS ]]
+}
+await "I's $TWO_PROJ_THREADS threads in each project reach the server" 30000 two_proj_on_server
+stop_server main
+out=$(bt j enroll "$(wp "$(repo_of j1)")" 2>&1)
+contains "J enrolls shareone" "$out" "enrolled"
+out=$(bt j enroll "$(wp "$(repo_of j2)")" 2>&1)
+contains "J enrolls sharetwo" "$out" "enrolled"
+await "J's daemon registers shareone" 10000 log_has "$(dlog j)" "enrolled project=github.com/e2e/shareone"
+await "J's daemon registers sharetwo" 10000 log_has "$(dlog j)" "enrolled project=github.com/e2e/sharetwo"
+start_server main "$SRV" "$PORT"
+await "J's daemon connects with 2 projects" 10000 log_has "$(dlog j)" "connected as j with 2 projects"
+two_proj_on_j() {
+  [[ $(ls "$(side_of j shareone)/refs/baton" 2>/dev/null | grep -c '^p1-') -eq $TWO_PROJ_THREADS &&
+    $(ls "$(side_of j sharetwo)/refs/baton" 2>/dev/null | grep -c '^p2-') -eq $TWO_PROJ_THREADS ]]
+}
+await "J follows all threads of both projects" 60000 two_proj_on_j
+lacks "J's log has no give-up line" "$(cat "$(dlog j)")" "could not send"
+check "J's shareone side repo passes fsck" gitd "$(side_of j shareone)" fsck --strict --no-dangling
+check "J's sharetwo side repo passes fsck" gitd "$(side_of j sharetwo)" fsck --strict --no-dangling
+for pair in "shareone p1" "sharetwo p2"; do
+  read -r proj prefix <<<"$pair"
+  j_logged_all() { [[ $(grep -c " follow ${prefix}-[^ ]* .* stored seq=[0-9]* objects=" "$(dlog j)") -eq $TWO_PROJ_THREADS ]]; }
+  await "J's log has a stored follow for each $proj thread" 10000 j_logged_all
+  j_stored=$(awk -v pfx="$prefix" '$0 ~ (" follow " pfx "-[^ ]+ .* stored seq=[0-9]+ objects=[0-9]+ ") {
+      n = $0; sub(/.* objects=/, "", n); sub(/ .*/, "", n); total += n + 0 }
+    END { print total + 0 }' "$(dlog j)")
+  echo "  J stored $j_stored objects across $TWO_PROJ_THREADS $proj threads; 200 files are shared"
+  check "J stores less than twice the shared files in $proj ($j_stored < 400)" test "$j_stored" -gt 0 -a "$j_stored" -lt 400
+done
 section_end
 
 # ==================================================================================================

@@ -88,6 +88,7 @@ struct Session<'a> {
     wants_sent: u64,
     wants_answered: u64,
     pool: Pool,
+    stored_while_pooled: HashMap<ProjectKey, Vec<Oid>>,
     spill: Option<PathBuf>,
     pending: VecDeque<In>,
     unsynced: BTreeSet<ProjectKey>,
@@ -161,6 +162,7 @@ pub async fn run(ws: Ws, handoff: Handoff<'_>) -> End {
         wants_sent: 0,
         wants_answered: 0,
         pool: pooled(&spill),
+        stored_while_pooled: HashMap::new(),
         spill,
         pending: VecDeque::new(),
         unsynced: BTreeSet::new(),
@@ -362,7 +364,7 @@ impl Session<'_> {
                 }
                 Some((tip, _)) => self.follow(key, *tip).await?,
                 None if self.projects.contains_key(&project) => self.follow(key, tip).await?,
-                None => {}
+                None => self.drop_pool_if_idle(),
             }
         }
         Ok(())
@@ -735,11 +737,24 @@ impl Session<'_> {
             return Ok(());
         };
         let began = Instant::now();
-        match writer.ingest(key.1.clone(), new, self.pool.clone()).await {
+        let pool = match self.stored_while_pooled.get(&key.0) {
+            Some(ids) => self.pool.without(ids),
+            None => self.pool.clone(),
+        };
+        match writer.ingest(key.1.clone(), new, pool).await {
             Ok(Landed::Moved(record, stored)) => {
+                let count = stored.len();
                 self.follows.remove(&key);
                 if self.nothing_pending_outside(&key.0) {
                     self.pool.remove(&stored);
+                    if let Some(remembered) = self.stored_while_pooled.remove(&key.0) {
+                        self.pool.remove(&remembered);
+                    }
+                } else if !stored.is_empty() {
+                    self.stored_while_pooled
+                        .entry(key.0.clone())
+                        .or_default()
+                        .extend(stored);
                 }
                 self.log.line(&format!(
                     "follow {} {} from {} stored seq={} objects={} in {:.1}ms",
@@ -747,7 +762,7 @@ impl Session<'_> {
                     new.short(),
                     record.turn.draft.machine,
                     record.turn.seq,
-                    stored.len(),
+                    count,
                     began.elapsed().as_secs_f64() * 1e3
                 ));
             }
@@ -821,6 +836,7 @@ impl Session<'_> {
 
     fn nothing_pending_outside(&self, project: &ProjectKey) -> bool {
         self.follows.keys().all(|(other, _)| other == project)
+            && self.follows_due.iter().all(|(other, ..)| other == project)
             && self
                 .unanswered_wants
                 .iter()
@@ -828,8 +844,12 @@ impl Session<'_> {
     }
 
     fn drop_pool_if_idle(&mut self) {
-        if self.follows.is_empty() && self.unanswered_wants.is_empty() {
+        if self.follows.is_empty()
+            && self.follows_due.is_empty()
+            && self.unanswered_wants.is_empty()
+        {
             self.pool = pooled(&self.spill);
+            self.stored_while_pooled.clear();
         }
     }
 

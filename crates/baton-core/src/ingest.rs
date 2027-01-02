@@ -126,12 +126,24 @@ impl Pool {
         if ids.is_empty() {
             return;
         }
+        self.remove_entries(ids);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            cache.remove(id);
+        }
+    }
+
+    pub fn without(&self, ids: &[Oid]) -> Self {
+        let mut copy = self.clone();
+        copy.remove_entries(ids);
+        copy
+    }
+
+    fn remove_entries(&mut self, ids: &[Oid]) {
         for id in ids {
             if let Some((_, Held::Mem(bytes))) = self.objects.remove(id) {
                 self.bytes -= bytes.len();
             }
-            cache.remove(id);
         }
     }
 
