@@ -733,14 +733,18 @@ impl Session<'_> {
         };
         let began = Instant::now();
         match writer.ingest(key.1.clone(), new, self.pool.clone()).await {
-            Ok(Landed::Moved(record)) => {
+            Ok(Landed::Moved(record, stored)) => {
                 self.follows.remove(&key);
+                if self.nothing_pending_outside(&key.0) {
+                    self.pool.remove(&stored);
+                }
                 self.log.line(&format!(
-                    "follow {} {} from {} stored seq={} in {:.1}ms",
+                    "follow {} {} from {} stored seq={} objects={} in {:.1}ms",
                     key.1,
                     new.short(),
                     record.turn.draft.machine,
                     record.turn.seq,
+                    stored.len(),
                     began.elapsed().as_secs_f64() * 1e3
                 ));
             }
@@ -794,6 +798,14 @@ impl Session<'_> {
         }
         self.drop_pool_if_idle();
         Ok(())
+    }
+
+    fn nothing_pending_outside(&self, project: &ProjectKey) -> bool {
+        self.follows.keys().all(|(other, _)| other == project)
+            && self
+                .unanswered_wants
+                .iter()
+                .all(|(other, _)| other == project)
     }
 
     fn drop_pool_if_idle(&mut self) {

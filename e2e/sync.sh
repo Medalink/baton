@@ -701,6 +701,13 @@ h_wanted=$(awk '/session [0-9]+: .* is h$/ { s = $0; sub(/.*session /, "", s); s
 echo "  the server sent H $h_wanted bytes for wants; the shared files are $shared_bytes bytes"
 check "H downloads less than twice the shared files ($h_wanted < 2 x $shared_bytes)" test "$h_wanted" -lt $((2 * shared_bytes))
 check "H downloads at least the shared files once ($h_wanted >= $shared_bytes)" test "$h_wanted" -ge "$shared_bytes"
+h_logged_all() { [[ $(grep -c ' follow sh-[^ ]* .* stored seq=[0-9]* objects=' "$(dlog h)") -eq $SHARED_THREADS ]]; }
+await "H's log has a stored follow for each of the $SHARED_THREADS threads" 10000 h_logged_all
+h_stored=$(awk '/ follow sh-[^ ]+ .* stored seq=[0-9]+ objects=[0-9]+ / {
+    n = $0; sub(/.* objects=/, "", n); sub(/ .*/, "", n); total += n + 0 }
+  END { print total + 0 }' "$(dlog h)")
+echo "  H stored $h_stored objects across $SHARED_THREADS threads; 200 files are shared"
+check "H stores less than twice the shared files ($h_stored < 400)" test "$h_stored" -gt 0 -a "$h_stored" -lt 400
 section_end
 
 # ==================================================================================================

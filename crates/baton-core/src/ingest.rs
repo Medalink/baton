@@ -108,10 +108,23 @@ impl Pool {
         } = object;
         let held = Held::Mem(bytes.into());
         self.bytes += held.len();
-        if let Some(old) = self.objects.insert(id, (kind, held)) {
-            self.bytes -= old.1.len();
+        if let Some((_, Held::Mem(old))) = self.objects.insert(id, (kind, held)) {
+            self.bytes -= old.len();
         }
         self.spill_down();
+    }
+
+    pub fn remove(&mut self, ids: &[Oid]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            if let Some((_, Held::Mem(bytes))) = self.objects.remove(id) {
+                self.bytes -= bytes.len();
+            }
+            cache.remove(id);
+        }
     }
 
     fn spill_down(&mut self) {

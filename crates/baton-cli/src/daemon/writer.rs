@@ -37,7 +37,7 @@ pub struct Outgoing {
 
 /// What became of the turns another machine moved.
 pub enum Landed {
-    Moved(Box<TurnRecord>),
+    Moved(Box<TurnRecord>, Vec<Oid>),
     Current,
     Missing(Vec<Oid>),
     Rejected(String),
@@ -430,12 +430,13 @@ fn ingest(repo: &SideRepo, thread: &ThreadId, new: TurnId, pool: &Pool) -> Resul
             new.short()
         ))),
         TipMove::Moved => {
+            let stored = intake.write.into_iter().map(|(_, id)| id).collect();
             let record = intake
                 .chain
                 .into_iter()
                 .next_back()
                 .expect("a new tip has at least one turn");
-            Ok(Landed::Moved(Box::new(record)))
+            Ok(Landed::Moved(Box::new(record), stored))
         }
     }
 }
